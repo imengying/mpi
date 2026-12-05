@@ -15,9 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::compat::Compat;
-use super::{
-    Block, Completion, Delta, LlmError, Message, Request, StopReason, hosted_search, plan_thinking,
-};
+use super::{Block, Completion, Delta, LlmError, Message, Request, StopReason, plan_thinking};
 use crate::config::Usage;
 
 /// The Responses API rejects `max_output_tokens` below 16.
@@ -313,7 +311,9 @@ pub fn build_request(req: &Request<'_>, stream: bool) -> ResponsesRequest {
                         }
                         // Citations are for the transcript. The server already folded them
                         // into the answer it produced.
-                        Block::Citation { .. } | Block::Image { .. } => {}
+                        Block::Citation { .. }
+                        | Block::Image { .. }
+                        | Block::RedactedThinking { .. } => {}
                     }
                 }
             }
@@ -349,15 +349,8 @@ pub fn build_request(req: &Request<'_>, stream: bool) -> ResponsesRequest {
         })
         .collect();
     // After the function tools, so their bytes stay the cache prefix.
-    match hosted_search(model, provider) {
-        Some(super::compat::SearchFormat::WebSearch) => {
-            tools.push(ToolDef::Hosted { kind: "web_search" });
-        }
-        Some(super::compat::SearchFormat::WebAndX) => {
-            tools.push(ToolDef::Hosted { kind: "web_search" });
-            tools.push(ToolDef::Hosted { kind: "x_search" });
-        }
-        _ => {}
+    if model.search {
+        tools.push(ToolDef::Hosted { kind: "web_search" });
     }
 
     let reasoning = plan.effort.map(|effort| Reasoning {
@@ -370,8 +363,7 @@ pub fn build_request(req: &Request<'_>, stream: bool) -> ResponsesRequest {
         instructions,
         input,
         tools,
-        tool_choice: (!req.tools.is_empty() || hosted_search(model, provider).is_some())
-            .then_some("auto"),
+        tool_choice: (!req.tools.is_empty() || model.search).then_some("auto"),
         max_output_tokens: Some(max_tokens.max(MIN_OUTPUT_TOKENS)),
         reasoning: reasoning.clone(),
         temperature: sampling.and_then(|params| params.temperature),
@@ -387,10 +379,8 @@ pub fn build_request(req: &Request<'_>, stream: bool) -> ResponsesRequest {
 /// Rebuild the item a stored thinking block came from.
 ///
 /// The signature is the item exactly as the server sent it, which is the only shape the
-/// server accepts back. A block without one (an older session, or a provider that does not
-/// encrypt) is dropped: an empty reasoning item is rejected, and a fabricated one would be
-/// worse than none. A block from another provider or model is dropped for the same reason —
-/// the encrypted payload is not readable there.
+/// server accepts back. Only signed blocks from the same provider and model are replayed;
+/// an unsigned preview or a foreign encrypted payload is not valid input.
 fn reasoning_item(
     thinking: &str,
     signature: Option<&str>,
@@ -485,27 +475,27 @@ pub struct StreamEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Item {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     role: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     summary: Option<Vec<SummaryPart>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     encrypted_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     content: Option<Vec<ItemContent>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     call_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     arguments: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     action: Option<serde_json::Value>,
     /// Fields this client does not interpret, kept so a search item can be sent back whole.
     #[serde(flatten, default)]
@@ -1059,7 +1049,7 @@ fn parse_arguments(raw: &str) -> serde_json::Value {
 }
 
 fn is_search_call(kind: &str) -> bool {
-    kind == "web_search_call" || kind == "x_search_call" || kind.ends_with("_search_call")
+    kind == "web_search_call"
 }
 
 fn search_payload(slot: &Slot, kind: &str) -> serde_json::Value {
@@ -1697,10 +1687,56 @@ mod tests {
         assert!(
             matches!(&content[0], Block::Hosted { payload, .. } if payload["id"] == "ws_1" && payload["status"] == "completed")
         );
+        let Block::Hosted { payload, .. } = &content[0] else {
+            panic!()
+        };
+        assert_eq!(
+            payload,
+            &serde_json::json!({
+                "type":"web_search_call", "id":"ws_1", "status":"completed",
+                "action":{"type":"search", "query":"pi"}
+            })
+        );
         assert!(matches!(&content[1], Block::Text { text } if text == "yes"));
         assert!(
             matches!(&content[2], Block::Citation { url, title } if url == "https://example.com" && title == "docs")
         );
+    }
+
+    #[test]
+    fn native_search_actions_round_trip_without_function_fields() {
+        let (mut model, provider) = fixtures();
+        model.search = true;
+        for action in [
+            serde_json::json!({"type":"search", "queries":["latest rust"], "sources":[{"type":"url", "url":"https://www.rust-lang.org"}]}),
+            serde_json::json!({"type":"open_page", "url":"https://www.rust-lang.org"}),
+            serde_json::json!({"type":"find_in_page", "url":"https://www.rust-lang.org", "pattern":"stable"}),
+        ] {
+            let item = serde_json::json!({
+                "type":"web_search_call", "id":"ws_1", "status":"completed",
+                "action":action, "results":[{"url":"https://www.rust-lang.org"}]
+            });
+            let mut assembler = Assembler::default();
+            assembler.issued_by(&provider.base_url, &model.id);
+            let response: FullResponse = serde_json::from_value(serde_json::json!({
+                "status":"completed", "output":[item.clone()]
+            }))
+            .unwrap();
+            let completion = response.assemble(assembler);
+            assert!(completion.tool_calls().is_empty());
+            let messages = [completion.message];
+            let req = Request {
+                provider: &provider,
+                model: &model,
+                messages: &messages,
+                tools: &[],
+                level: "high",
+                session_id: "s",
+                cache_hints: false,
+            };
+            let body = serde_json::to_value(build_request(&req, true)).unwrap();
+            assert_eq!(body["input"], serde_json::json!([item]));
+        }
     }
     /// The Responses API takes a tool output as a string *or* a content-item array; an image
     /// has to go out as the array, because a string cannot hold pixels.

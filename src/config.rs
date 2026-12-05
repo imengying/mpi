@@ -66,8 +66,8 @@ pub struct ModelConfig {
     pub reasoning: bool,
     /// Levels this model accepts. Absent + `reasoning` means all five.
     pub thinking_levels: Vec<String>,
-    /// Use the provider's hosted search. Off unless asked: most models cannot search, and
-    /// a tool that appears and disappears between turns breaks the cache prefix.
+    /// Declare the protocol's native web search tool. The upstream must support it.
+    /// Fixed per model so the tool list stays stable between turns.
     pub search: bool,
     /// Sampling overrides keyed by the effective thinking level. These are sent on
     /// OpenAI-compatible Responses routes; other protocols reject these overrides.
@@ -269,10 +269,6 @@ pub enum ConfigError {
         level: String,
         reason: String,
     },
-    #[error(
-        "provider「{provider}」的模型「{model}」打开了 search，但这个接口没有可用的原生搜索写法。在 compat.search_format 里指定：responses 用 web_search 或 web_and_x，messages 用 anthropic。DeepSeek 官方接口不能原生搜索，请把 search 设为 false"
-    )]
-    NoNativeSearch { provider: String, model: String },
 }
 
 /// Every field the config understands, per level.
@@ -311,15 +307,11 @@ mod fields {
     ];
     pub const COMPACTION: [&str; 2] = ["reserve_tokens", "keep_recent_tokens"];
     pub const SAMPLING: [&str; 2] = ["temperature", "top_p"];
-    /// Only the keys `compat::CompatPatch` still has. The rest named Chat Completions
-    /// switches, which no longer exist: leaving them here would let a config set one and
-    /// hear nothing back, which is exactly the silent no-op this check exists to prevent.
-    pub const COMPAT: [&str; 5] = [
-        "requires_assistant_after_tool_result",
+    /// Kept in sync with `compat::CompatPatch`; unknown options are rejected.
+    pub const COMPAT: [&str; 3] = [
         "supports_strict_mode",
         "send_session_affinity",
         "supports_long_cache",
-        "search_format",
     ];
 }
 
@@ -465,11 +457,8 @@ fn check_unknown_fields(raw: &serde_json::Value) -> Result<(), ConfigError> {
 pub fn home_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(NEW_HOME)
+        .join(".pi")
 }
-
-/// The directory name the store lives under.
-pub const NEW_HOME: &str = ".pi";
 
 pub fn config_path() -> PathBuf {
     home_dir().join("config.json")
@@ -600,17 +589,6 @@ impl Config {
                     return Err(bad("base_url 必须是无凭据、查询或片段的 HTTP(S) URL"));
                 }
             }
-            for patch in std::iter::once(provider.compat.as_ref())
-                .chain(provider.models.iter().map(|m| m.compat.as_ref()))
-                .flatten()
-            {
-                if let Some(format) = patch.search_format
-                    && format != crate::llm::compat::SearchFormat::Off
-                    && provider.api().is_some_and(|api| !format.fits(api))
-                {
-                    return Err(bad("compat.search_format 与 api 不匹配"));
-                }
-            }
             if provider.api().is_none() {
                 return Err(ConfigError::BadApi(provider.name.clone()));
             }
@@ -661,16 +639,6 @@ impl Config {
                             model: model.id.clone(),
                             level: level.clone(),
                             reason: reason.into(),
-                        });
-                    }
-                }
-                if model.search {
-                    let format = provider.compat(model).search_format;
-                    let api = provider.api().unwrap_or(crate::llm::Api::OpenAiResponses);
-                    if format.is_none_or(|format| !format.fits(api)) {
-                        return Err(ConfigError::NoNativeSearch {
-                            provider: provider.name.clone(),
-                            model: model.id.clone(),
                         });
                     }
                 }
@@ -779,8 +747,7 @@ impl Provider {
             &self.base_url
         };
         let mut compat = Compat::from_base_url(base_url, api);
-        // Gateways host several model families on one URL. DeepSeek's reasoning protocol
-        // belongs to the model, so a neutral gateway must not drop its reasoning history.
+        // Model settings override provider-wide defaults.
         if let Some(overrides) = &self.compat {
             compat.apply(overrides);
         }
@@ -879,12 +846,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_transport_options_and_capabilities_are_validated() {
+    fn provider_transport_options_are_validated() {
         for patch in [
             serde_json::json!({"request_max_retries":21}),
             serde_json::json!({"stream_max_retries":21}),
             serde_json::json!({"stream_idle_timeout_ms":0}),
-            serde_json::json!({"base_url":"https://api.openai.com.attacker.test", "compat":{"search_format":"anthropic"}}),
             serde_json::json!({"base_url":"https://secret@example.test/v1"}),
             serde_json::json!({"base_url":"file:///tmp/api"}),
         ] {
@@ -901,9 +867,25 @@ mod tests {
         let cfg: Config = serde_json::from_value(serde_json::json!({"providers":[{
             "name":"p", "api":"responses", "base_url":"http://localhost:8000/v1", "request_max_retries":0,
             "stream_max_retries":2, "stream_idle_timeout_ms":50,
-            "compat":{"search_format":"web_search"}, "models":[{"id":"m", "search":true}]
+            "models":[{"id":"m"}]
         }]})).unwrap();
         cfg.validate(Path::new("config.json")).unwrap();
+    }
+
+    #[test]
+    fn native_search_needs_only_the_model_switch_on_either_protocol() {
+        for api in ["messages", "responses"] {
+            for base_url in ["", "https://gateway.example/v1", "http://localhost:8000/v1"] {
+                let raw = serde_json::json!({"providers":[{
+                    "name":"p", "api":api, "base_url":base_url,
+                    "models":[{"id":"m", "search":true}]
+                }]});
+                check_unknown_fields(&raw).unwrap();
+                let cfg: Config = serde_json::from_value(raw).unwrap();
+                cfg.validate(Path::new("config.json")).unwrap();
+                assert!(cfg.providers[0].models[0].search);
+            }
+        }
     }
 
     #[test]
@@ -1136,6 +1118,7 @@ mod tests {
             "requires_reasoning_content_on_assistant",
             "supports_usage_in_streaming",
             "supports_cache_control",
+            "requires_assistant_after_tool_result",
         ] {
             let raw = serde_json::json!({
                 "providers": [{
@@ -1186,6 +1169,10 @@ mod tests {
             // A compat switch.
             serde_json::json!({"providers":[{"name":"p","api":"responses",
                 "compat":{"sendSessionAffinityHeaders":true},"models":[{"id":"m"}]}]}),
+            serde_json::json!({"providers":[{"name":"p","api":"responses",
+                "compat":{"search_format":"web_search"},"models":[{"id":"m"}]}]}),
+            serde_json::json!({"providers":[{"name":"p","api":"messages",
+                "models":[{"id":"m","compat":{"search_format":"anthropic"}}]}]}),
             // The shell block.
             serde_json::json!({"shell":{"shell":"/bin/zsh"},"providers":[{"name":"p",
                 "api":"responses","models":[{"id":"m"}]}]}),
@@ -1215,11 +1202,9 @@ mod tests {
                 "api_key_env": "P_API_KEY",
                 "api_key": "sk-x",
                 "compat": {
-                    "requires_assistant_after_tool_result": false,
                     "supports_strict_mode": false,
                     "send_session_affinity": true,
-                    "supports_long_cache": false,
-                    "search_format": "off"
+                    "supports_long_cache": false
                 },
                 "models": [{
                     "id": "m",

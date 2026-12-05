@@ -326,8 +326,7 @@ impl Session {
 
     /// The `/permissions` choice of the newest recorded turn.
     ///
-    /// `Ask` until a turn is recorded, which is also what an older file's absent field
-    /// means: the session asked, because that is the only thing it could do.
+    /// `Ask` until a turn is recorded.
     pub fn current_permission_mode(&self) -> crate::auth::guard::PermissionMode {
         self.records
             .iter()

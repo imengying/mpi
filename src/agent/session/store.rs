@@ -214,15 +214,14 @@ mod tests {
     }
 
     #[test]
-    fn a_file_with_nothing_in_it_still_gets_a_label() {
-        // New sessions no longer produce such a file, but older ones exist on disk, and a
-        // `/resume` row with an empty description would look like a bug.
+    fn a_session_without_text_still_gets_a_label() {
+        // An image-only conversation has no text snippet.
         let summary = SessionSummary {
             path: PathBuf::from("/tmp/x.jsonl"),
             id: "01a0b8d0".into(),
             name: None,
             modified: std::time::SystemTime::UNIX_EPOCH,
-            messages: 0,
+            messages: 1,
             snippet: String::new(),
         };
         assert_eq!(summary.label(40), "(空白会话)");

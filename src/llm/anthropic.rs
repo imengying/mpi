@@ -7,9 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Block, Completion, Delta, LlmError, Message, Request, StopReason, hosted_search, plan_thinking,
-};
+use super::{Block, Completion, Delta, LlmError, Message, Request, StopReason, plan_thinking};
 use crate::config::Usage;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -60,11 +58,15 @@ enum OutBlock {
     },
     /// An image block. Anthropic takes base64 in a nested `source` object, unlike OpenAI's
     /// single data-URI string.
-    Image { source: ImageSource },
+    Image {
+        source: ImageSource,
+    },
     Thinking {
         thinking: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        signature: Option<String>,
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
     },
     ToolUse {
         id: String,
@@ -262,15 +264,22 @@ pub fn build_request(req: &Request<'_>) -> MessagesRequest {
                         Block::Thinking {
                             thinking,
                             signature,
-                        } => out.push(OutBlock::Thinking {
-                            thinking: thinking.clone(),
-                            // A signature belongs to the provider that issued it. A session
-                            // that switched models leaves the other protocol's signature on
-                            // the block, and Anthropic rejects one it did not sign.
-                            signature: signature.clone().filter(|sig| {
-                                !sig.starts_with(crate::llm::responses::SIGNATURE_PREFIX)
-                            }),
-                        }),
+                        } => {
+                            // Interrupted previews and Responses signatures are not valid
+                            // Anthropic thinking blocks. Keep them in the transcript only.
+                            if let Some(signature) = signature.as_ref().filter(|sig| {
+                                !sig.is_empty()
+                                    && !sig.starts_with(crate::llm::responses::SIGNATURE_PREFIX)
+                            }) {
+                                out.push(OutBlock::Thinking {
+                                    thinking: thinking.clone(),
+                                    signature: signature.clone(),
+                                });
+                            }
+                        }
+                        Block::RedactedThinking { data } => {
+                            out.push(OutBlock::RedactedThinking { data: data.clone() });
+                        }
                         Block::ToolCall {
                             id,
                             name,
@@ -358,7 +367,7 @@ pub fn build_request(req: &Request<'_>) -> MessagesRequest {
             })
         })
         .collect();
-    if hosted_search(model, provider) == Some(super::compat::SearchFormat::Anthropic) {
+    if model.search {
         // After the function tools, so the cache breakpoint on the last of them does not move.
         tools.push(ToolEntry::WebSearch {
             kind: "web_search_20250305",
@@ -493,6 +502,8 @@ struct WireBlock {
     #[serde(default)]
     signature: Option<String>,
     #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     name: Option<String>,
@@ -543,6 +554,7 @@ enum Partial {
         text: String,
         signature: Option<String>,
     },
+    RedactedThinking(String),
     ToolUse {
         id: String,
         name: String,
@@ -564,11 +576,14 @@ impl Partial {
         match self {
             Partial::Text(text) => (!text.is_empty()).then_some(Block::Text { text }),
             Partial::Thinking { text, signature } => {
-                (!text.is_empty()).then_some(Block::Thinking {
-                    thinking: text,
-                    signature,
-                })
+                // With display omitted, the signature carries all of the reasoning.
+                (!text.is_empty() || signature.as_ref().is_some_and(|sig| !sig.is_empty()))
+                    .then_some(Block::Thinking {
+                        thinking: text,
+                        signature,
+                    })
             }
+            Partial::RedactedThinking(data) => Some(Block::RedactedThinking { data }),
             Partial::ToolUse { id, name, json } => {
                 let arguments = if json.trim().is_empty() {
                     serde_json::Value::Object(serde_json::Map::new())
@@ -663,6 +678,9 @@ impl Assembler {
             self.blocks.push(Partial::Text(String::new()));
         }
         self.blocks[index] = match block.block_type.as_deref() {
+            Some("redacted_thinking") => {
+                Partial::RedactedThinking(block.data.clone().unwrap_or_default())
+            }
             Some("server_tool_use") => Partial::Hosted {
                 kind: "server_tool_use".into(),
                 id: block.id.clone().unwrap_or_default(),
@@ -680,8 +698,8 @@ impl Assembler {
                 content: block.content.clone(),
             },
             _ if block.thinking.is_some() || block.signature.is_some() => Partial::Thinking {
-                text: String::new(),
-                signature: None,
+                text: block.thinking.clone().unwrap_or_default(),
+                signature: block.signature.clone(),
             },
             _ if block.id.is_some() && block.name.is_some() => Partial::ToolUse {
                 id: String::new(),
@@ -962,6 +980,12 @@ impl FullResponse {
         }
         let mut content = Vec::new();
         for block in self.content {
+            if block.block_type.as_deref() == Some("redacted_thinking") {
+                content.push(Block::RedactedThinking {
+                    data: block.data.unwrap_or_default(),
+                });
+                continue;
+            }
             if matches!(
                 block.block_type.as_deref(),
                 Some("server_tool_use") | Some("web_search_tool_result")
@@ -1120,6 +1144,130 @@ mod tests {
         let body = serde_json::to_value(build_request(&req)).unwrap();
         assert!(body["thinking"].is_null());
         assert_eq!(body["max_tokens"], 16000);
+    }
+
+    #[test]
+    fn interrupted_and_foreign_thinking_do_not_poison_the_next_request() {
+        let (model, provider) = fixtures();
+        for signature in [
+            None,
+            Some(String::new()),
+            Some(format!("{}opaque", crate::llm::responses::SIGNATURE_PREFIX)),
+        ] {
+            for answer in [None, Some("已写出的回答")] {
+                let mut content = vec![Block::Thinking {
+                    thinking: "未完成的推理".into(),
+                    signature: signature.clone(),
+                }];
+                if let Some(text) = answer {
+                    content.push(Block::Text { text: text.into() });
+                }
+                let messages = [
+                    Message::user_text("开始"),
+                    Message::Assistant {
+                        content,
+                        stop_reason: Some(StopReason::Aborted),
+                    },
+                    Message::user_text("继续"),
+                ];
+                let body = serde_json::to_value(build_request(&Request {
+                    model: &model,
+                    provider: &provider,
+                    messages: &messages,
+                    tools: &[],
+                    level: "high",
+                    session_id: "s",
+                    cache_hints: false,
+                }))
+                .unwrap();
+                let mut expected = vec![serde_json::json!({
+                    "role":"user", "content":[{"type":"text", "text":"开始"}]
+                })];
+                if let Some(text) = answer {
+                    expected.push(serde_json::json!({
+                        "role":"assistant", "content":[{"type":"text", "text":text}]
+                    }));
+                }
+                expected.push(serde_json::json!({
+                    "role":"user", "content":[{"type":"text", "text":"继续"}]
+                }));
+                assert_eq!(body["messages"], serde_json::json!(expected));
+                assert_eq!(messages[1].thinking(), "未完成的推理");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_and_redacted_thinking_survive_stream_storage_and_tool_replay() {
+        let (model, provider) = fixtures();
+        for thinking in ["", "已完成的推理"] {
+            let blocks = serde_json::json!([
+                {"type":"thinking", "thinking":thinking, "signature":"signed-reasoning"},
+                {"type":"redacted_thinking", "data":"encrypted-reasoning"},
+                {"type":"tool_use", "id":"c1", "name":"read", "input":{}}
+            ]);
+            let full: FullResponse = serde_json::from_value(serde_json::json!({
+                "content":blocks, "stop_reason":"tool_use"
+            }))
+            .unwrap();
+            let full = full.assemble(&provider.base_url, &model.id);
+            let mut stream = Assembler::default();
+            stream.issued_by(&provider.base_url, &model.id);
+            let mut deltas = Vec::new();
+            for event in [
+                serde_json::json!({"type":"content_block_start", "index":0, "content_block":{"type":"thinking", "thinking":"", "signature":""}}),
+                serde_json::json!({"type":"content_block_delta", "index":0, "delta":{"type":"thinking_delta", "thinking":thinking}}),
+                serde_json::json!({"type":"content_block_delta", "index":0, "delta":{"type":"signature_delta", "signature":"signed-reasoning"}}),
+                serde_json::json!({"type":"content_block_stop", "index":0}),
+                serde_json::json!({"type":"content_block_start", "index":1, "content_block":blocks[1]}),
+                serde_json::json!({"type":"content_block_stop", "index":1}),
+                serde_json::json!({"type":"content_block_start", "index":2, "content_block":blocks[2]}),
+                serde_json::json!({"type":"content_block_stop", "index":2}),
+                serde_json::json!({"type":"message_delta", "delta":{"stop_reason":"tool_use"}}),
+                serde_json::json!({"type":"message_stop"}),
+            ] {
+                stream.feed(serde_json::from_value(event).unwrap(), &mut |d| {
+                    deltas.push(d)
+                });
+            }
+            let streamed = stream.finish_stream();
+            assert!(streamed.error.is_none());
+            assert_eq!(streamed.message, full.message);
+            assert!(!deltas.iter().any(|d| matches!(d, Delta::Notice(_))));
+            let failed = streamed.clone().failed("stream interrupted");
+            assert!(failed.tool_calls().is_empty());
+            assert!(matches!(&failed.message, Message::Assistant { content, .. }
+                if content.iter().all(|block| matches!(block, Block::Thinking { signature: None, .. }))));
+            let stored: Message =
+                serde_json::from_value(serde_json::to_value(streamed.message).unwrap()).unwrap();
+            let messages = [
+                Message::user_text("读一下文件"),
+                stored,
+                Message::Tool {
+                    tool_call_id: "c1".into(),
+                    name: "read".into(),
+                    content: "文件内容".into(),
+                    status: crate::llm::ToolStatus::Success,
+                    images: Vec::new(),
+                },
+            ];
+            let request = Request {
+                model: &model,
+                provider: &provider,
+                messages: &messages,
+                tools: &[],
+                level: "high",
+                session_id: "s",
+                cache_hints: false,
+            };
+            let body = serde_json::to_value(build_request(&request)).unwrap();
+            assert_eq!(body["messages"][1]["content"], blocks);
+            let switched =
+                serde_json::to_value(crate::llm::responses::build_request(&request, true)).unwrap();
+            assert_eq!(switched["input"].as_array().unwrap().len(), 3);
+            assert_eq!(switched["input"][1]["type"], "function_call");
+            assert_eq!(switched["input"][2]["type"], "function_call_output");
+        }
     }
 
     #[test]
@@ -1331,7 +1479,7 @@ mod tests {
         let events = [
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search"}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"pi\"}"}}"#,
-            r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","url":"https://example.com","title":"docs"}]}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","url":"https://example.com","title":"docs","encrypted_content":"opaque-search-content"}]}}"#,
             r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
             r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"yes"}}"#,
             r#"{"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://example.com","title":"docs"}}}"#,
@@ -1358,6 +1506,26 @@ mod tests {
         );
         assert!(matches!(&content[2], Block::Text { text } if text == "yes"));
         assert!(matches!(&content[3], Block::Citation { url, .. } if url == "https://example.com"));
+        let body = serde_json::to_value(build_request(&Request {
+            model: &model,
+            provider: &provider,
+            messages: std::slice::from_ref(&completion.message),
+            tools: &[],
+            level: "high",
+            session_id: "s",
+            cache_hints: false,
+        }))
+        .unwrap();
+        for (index, block) in content[..2].iter().enumerate() {
+            let Block::Hosted { payload, .. } = block else {
+                panic!()
+            };
+            assert_eq!(&body["messages"][0]["content"][index], payload);
+        }
+        assert_eq!(
+            body["messages"][0]["content"][1]["content"][0]["encrypted_content"],
+            "opaque-search-content"
+        );
     }
     /// An Anthropic tool result accepts a block array, so the image rides inside the result.
     #[test]

@@ -324,7 +324,8 @@ fn responses_requests_carry_the_prompt_cache_key() {
 fn summary_requests_keep_the_prefix_without_reusing_the_main_cache_key() {
     use mpi::agent::compact::{SummaryRequest, prepare_summary};
     use mpi::llm::{StopReason, client::summary_request_body, responses};
-    let (model, provider) = fixtures();
+    let (mut model, provider) = fixtures();
+    model.search = true;
     let tools = tools();
     let prefix = vec![
         Message::user_text("第一项任务"),
@@ -332,7 +333,7 @@ fn summary_requests_keep_the_prefix_without_reusing_the_main_cache_key() {
             content: vec![
                 Block::Thinking {
                     thinking: "保留这段原始推理".into(),
-                    signature: None,
+                    signature: Some("signed-reasoning".into()),
                 },
                 Block::ToolCall {
                     id: "c1".into(),
@@ -471,8 +472,8 @@ fn a_summary_budget_counts_replayed_thinking_on_every_protocol() {
             system_prompt: Some(SYSTEM),
             custom_instructions: None,
         };
-        // Both protocols send the draft back, so the budget has to count it; either way
-        // planning must still succeed and must not rewrite the source.
+        // Planning conservatively counts stored thinking, including previews that the
+        // protocol may omit. It must still succeed without rewriting the source.
         let before = history.clone();
         let prepared = prepare_summary(&settings, &history, false).unwrap();
         assert!(!prepared.messages.is_empty(), "{api}");

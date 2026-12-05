@@ -104,10 +104,9 @@ impl Agent {
 
     /// One request/response cycle, including its tool calls.
     pub(super) async fn assistant_turn(&mut self) -> anyhow::Result<TurnEnd> {
-        let (provider, model, compat) = {
+        let (provider, model) = {
             let (provider, model) = self.model()?;
-            let compat = provider.compat(model);
-            (provider.clone(), model.clone(), compat)
+            (provider.clone(), model.clone())
         };
         // Built once. The threshold check below only reads it; cloning the history a
         // second time would copy every image in the context on the common path, where
@@ -150,12 +149,6 @@ impl Agent {
                     content: prompt.clone(),
                 },
             );
-        }
-        // Some gateways reject a history that ends with a tool result.
-        if compat.requires_assistant_after_tool_result
-            && matches!(messages.last(), Some(Message::Tool { .. }))
-        {
-            messages.push(Message::assistant_text("继续。"));
         }
         let level = self.level.clone();
         let session_id = self.session.header().id.clone();

@@ -92,6 +92,10 @@ pub enum Block {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// Opaque Anthropic reasoning, replayed unchanged alongside signed thinking.
+    RedactedThinking {
+        data: String,
+    },
     ToolCall {
         id: String,
         name: String,
@@ -195,37 +199,6 @@ impl Message {
         }
     }
 
-    /// Give an empty result something to say, so it can be sent.
-    ///
-    /// Sessions recorded before the tool layer normalised its output already contain empty
-    /// tool messages, and those sessions cannot be resumed: the upstream rejects the request
-    /// and every later turn fails the same way. Rewriting the stored file would be a silent
-    /// edit of the user's history; repairing the message as it is assembled fixes the request
-    /// and leaves the record alone.
-    ///
-    /// The text matches what a silent success gets at the source, so a session behaves the
-    /// same whether it was recorded before or after the fix.
-    pub fn repaired(mut self) -> Self {
-        match &mut self {
-            Message::Tool { content, .. } if content.trim().is_empty() => {
-                *content = crate::tools::NO_OUTPUT.to_string();
-            }
-            Message::Tool { .. } => {}
-            Message::User { content } | Message::Assistant { content, .. } => {
-                // An assistant turn that carried only a tool call has no text, which is a
-                // normal shape and not an empty message: the blocks are what matter. Only a
-                // list with nothing in it is empty.
-                if content.is_empty() {
-                    content.push(Block::Text {
-                        text: crate::tools::NO_OUTPUT.to_string(),
-                    });
-                }
-            }
-            Message::System { .. } => {}
-        }
-        self
-    }
-
     pub fn text(&self) -> String {
         let blocks = match self {
             Message::System { content } => return content.clone(),
@@ -282,9 +255,8 @@ impl Message {
 
     /// chars/4 estimate of what this message costs the request it is part of.
     ///
-    /// Thinking counts. Both protocols send the block back — Anthropic the text it signed,
-    /// Responses the encrypted reasoning item — so a draft occupies prompt space and has to
-    /// be measured.
+    /// Thinking counts because signed blocks can be replayed. This estimate is conservative:
+    /// unsigned previews and foreign signatures may be omitted by the request builder.
     ///
     /// An image is charged a fixed cost rather than its byte length: providers bill by
     /// tiles or by a visual-token formula, not by how well a PNG compressed, so measuring
@@ -309,6 +281,7 @@ impl Message {
             match block {
                 Block::Text { text } => tokens += util::estimate_tokens(text),
                 Block::Thinking { thinking, .. } => tokens += util::estimate_tokens(thinking),
+                Block::RedactedThinking { data } => tokens += util::estimate_tokens(data),
                 Block::ToolCall {
                     name, arguments, ..
                 } => {
@@ -424,7 +397,12 @@ impl Completion {
         } = &mut self.message
         {
             *stop_reason = Some(StopReason::Error);
-            content.retain(|block| !matches!(block, Block::ToolCall { .. } | Block::Hosted { .. }));
+            content.retain(|block| {
+                !matches!(
+                    block,
+                    Block::ToolCall { .. } | Block::Hosted { .. } | Block::RedactedThinking { .. }
+                )
+            });
             for block in content {
                 if let Block::Thinking { signature, .. } = block {
                     *signature = None;
@@ -562,17 +540,6 @@ pub(crate) fn pending_tool_calls(messages: &[Message]) -> Result<Vec<(String, St
         }
     }
     Ok(pending)
-}
-
-/// The hosted-search shape to send on this request, if the model asked for it and the
-/// provider has one that fits its protocol.
-pub fn hosted_search(model: &ModelConfig, provider: &Provider) -> Option<compat::SearchFormat> {
-    if !model.search {
-        return None;
-    }
-    let format = provider.compat(model).search_format?;
-    let api = provider.api().unwrap_or(Api::OpenAiResponses);
-    format.fits(api).then_some(format)
 }
 
 /// One citation, the way it is shown under an answer.

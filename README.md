@@ -56,7 +56,9 @@ cargo build --release
 install -m755 target/release/pi ~/.local/bin/pi
 ```
 
-要求 rustc 1.98+（edition 2024）。
+使用最新 Rust stable（edition 2024），当前最低版本为 1.100.1。
+`rust-toolchain.toml` 跟随 stable，并安装 rustfmt、Clippy；使用 rustup 时可运行
+`rustup update stable` 更新工具链。
 
 ## 配置
 
@@ -103,7 +105,7 @@ pi 没有内置模型目录，也不会去猜。没配置 providers 会直接报
 | `models[].context_window` | 底栏容量与告警阈值；缺失时显示 `?` |
 | `models[].max_tokens` | 单次回复上限，缺省 8192 |
 | `models[].reasoning` | 是否支持推理，决定 `/model` 选完要不要问级别 |
-| `models[].search` | 是否使用该接口的原生搜索，缺省 `false`。整段会话要么一直开要么一直关 |
+| `models[].search` | 是否启用协议原生网页搜索，缺省 `false`；需要上游支持。在该模型的整个会话中保持固定 |
 | `models[].thinking_levels` | 该模型支持的级别；`reasoning` 为真但缺失时表示五档全支持 |
 | `models[].sampling_params_by_thinking_level` | 按级别设置 `temperature` / `top_p`；非推理模型用 `off`，仅支持 `responses`，未配置的字段不发送 |
 | `models[].compat` | 覆盖兼容开关，见下 |
@@ -144,9 +146,9 @@ pi 没有内置模型目录，也不会去猜。没配置 providers 会直接报
 
 ### 兼容开关
 
-能力默认值只匹配官方主机 `api.openai.com`、`api.anthropic.com` 和 `api.x.ai`，不按域名片段猜测。
-未知网关默认关闭原生搜索、严格工具模式和长缓存；用 `compat` 显式开启。
-`compat` 可以是 provider 级或 model 级，model 级优先；搜索格式必须与协议匹配。
+未知网关默认关闭严格工具模式和长缓存；用 `compat` 显式开启。
+这些能力的默认值按完整主机名匹配，不按域名片段猜测。
+`compat` 可以是 provider 级或 model 级，model 级优先。
 
 ```json
 "compat": {
@@ -160,19 +162,26 @@ pi 没有内置模型目录，也不会去猜。没配置 providers 会直接报
 - `supports_strict_mode`：Responses 工具定义是否发送 `strict`。
 - `send_session_affinity`：是否发送会话粘性头。
 - `supports_long_cache`：Messages 是否发送长缓存提示。
-- `requires_assistant_after_tool_result`：工具结果后是否补一条助手消息。
-- `search_format`：`web_search` / `web_and_x` / `anthropic` / `off`。
-
-`search: true` 时按 `base_url` 选写法：Responses 追加 `web_search`（x.ai 再加 `x_search`），
-Messages 追加 `web_search_20250305`。未检测到支持的格式，或格式与协议不符时，启动会报错。
-
-当前实现对 DeepSeek、智谱 / Z.ai、通义的 Responses 路由不启用原生搜索，
-在这些路由配置 `search: true` 会在启动时报错。
 
 采样参数只在 `responses` 下发送，并由上游模型决定是否支持；`messages` 配置这些参数会报错。
 
-搜索默认关闭，未开启时请求前缀与以前一致。摘要请求会强制关掉搜索。引用只出现在界面上，
-不写进发给模型的历史。
+### 原生网页搜索
+
+在模型配置中设置 `"search": true`，pi 就会在同一个模型请求的 `tools` 中声明原生搜索：
+
+| `api` | 发给上游的工具 |
+|---|---|
+| `responses` | `{"type":"web_search"}`，见 [OpenAI 文档](https://developers.openai.com/api/docs/guides/tools-web-search) |
+| `messages` | `{"type":"web_search_20250305","name":"web_search","max_uses":5}`，见 [Claude 文档](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) |
+
+Messages 使用官方的基础网页搜索工具。两种协议都由上游执行搜索，使用当前 provider 的地址和
+API key，不需要另配搜索服务。兼容网关也按 `api` 直接发送，不维护搜索域名名单。
+`search` 默认关闭；只有上游模型和网关支持原生搜索时才应开启，兼容对话协议不代表支持搜索。
+上游拒绝请求时正常显示其错误，pi 不回退到独立搜索实现。
+
+搜索记录随会话保存，并只回传给发出记录的 provider 和模型，不作为本地函数工具执行。
+摘要请求保留工具声明以复用缓存，但用 `tool_choice: none` 禁止搜索和其他工具调用。
+引用链接显示在界面上，不另外拼入发给模型的历史。
 
 ## 启动
 

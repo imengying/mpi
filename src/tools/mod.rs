@@ -51,8 +51,13 @@ pub struct ToolOutput {
 
 impl ToolOutput {
     pub fn text(content: impl Into<String>) -> Self {
+        let content = content.into();
         ToolOutput {
-            content: content.into(),
+            content: if content.trim().is_empty() {
+                NO_OUTPUT.to_string()
+            } else {
+                content
+            },
             display: Display::None,
             is_error: false,
             duration: None,
@@ -125,20 +130,12 @@ pub(crate) const NO_OUTPUT: &str = "（无输出）";
 ///
 /// The empty case is not an error: a command that succeeded silently is a normal outcome.
 /// But an empty `content` travels into the conversation as an empty message, which some
-/// upstreams refuse for the entire request. Filling it in here means no tool can reintroduce
-/// the problem by forgetting to, and an already-stored session that has empty messages is
-/// repaired on the way out by [`crate::llm::Message::repaired`].
+/// upstreams refuse for the entire request. Normalise it before the result is recorded.
 pub(crate) fn tool_output(content: String, display: Display, is_error: bool) -> ToolOutput {
     ToolOutput {
-        content: if content.trim().is_empty() {
-            NO_OUTPUT.to_string()
-        } else {
-            content
-        },
         display,
         is_error,
-        duration: None,
-        images: Vec::new(),
+        ..ToolOutput::text(content)
     }
 }
 
@@ -423,6 +420,7 @@ mod tests {
     /// which is exactly the shape the user hit.
     #[test]
     fn a_silent_success_still_produces_a_message() {
+        assert_eq!(ToolOutput::text("").content, NO_OUTPUT);
         let out = tool_output(String::new(), Display::None, false);
         assert_eq!(out.content, NO_OUTPUT);
         assert!(!out.is_error, "a silent success is not a failure");
