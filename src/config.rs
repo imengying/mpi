@@ -779,6 +779,14 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub fn prompt_tokens(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    pub fn exceeds_window(&self, window: u64) -> bool {
+        window > 0 && self.prompt_tokens() > window
+    }
+
     pub fn is_meaningful(&self) -> bool {
         self.input > 0 || self.output > 0 || self.cache_read > 0 || self.cache_write > 0
     }
@@ -792,7 +800,7 @@ impl Usage {
 
     /// Cache hit rate over the prompt tokens of the most recent request.
     pub fn hit_rate(&self) -> Option<f64> {
-        let prompt = self.input + self.cache_read + self.cache_write;
+        let prompt = self.prompt_tokens();
         (prompt > 0).then(|| self.cache_read as f64 / prompt as f64 * 100.0)
     }
 }

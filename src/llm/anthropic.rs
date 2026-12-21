@@ -171,7 +171,13 @@ enum ToolEntry {
 pub struct ThinkingConfig {
     #[serde(rename = "type")]
     kind: &'static str,
-    budget_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OutputConfig {
+    effort: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -187,6 +193,8 @@ pub struct MessagesRequest {
     tool_choice: Option<ToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig>,
     pub stream: bool,
 }
 
@@ -346,7 +354,7 @@ pub fn build_request(req: &Request<'_>) -> MessagesRequest {
     {
         match block {
             OutBlock::Text { cache_control, .. } | OutBlock::ToolResult { cache_control, .. } => {
-                *cache_control = Some(cache.clone())
+                *cache_control = Some(cache)
             }
             _ => {}
         }
@@ -376,6 +384,35 @@ pub fn build_request(req: &Request<'_>) -> MessagesRequest {
         });
     }
 
+    let (thinking, output_config) = if compat.deepseek_messages {
+        // DeepSeek defaults to thinking enabled (`high`) when `thinking` is absent and
+        // reads effort from `output_config.effort` rather than `budget_tokens`.
+        match plan.effort {
+            Some(effort) => (
+                Some(ThinkingConfig {
+                    kind: "enabled",
+                    budget_tokens: None,
+                }),
+                Some(OutputConfig { effort }),
+            ),
+            None => (
+                Some(ThinkingConfig {
+                    kind: "disabled",
+                    budget_tokens: None,
+                }),
+                None,
+            ),
+        }
+    } else {
+        (
+            thinking_budget.map(|budget_tokens| ThinkingConfig {
+                kind: "enabled",
+                budget_tokens: Some(budget_tokens),
+            }),
+            None,
+        )
+    };
+
     MessagesRequest {
         model: model.id.clone(),
         max_tokens,
@@ -383,10 +420,8 @@ pub fn build_request(req: &Request<'_>) -> MessagesRequest {
         messages,
         tools,
         tool_choice: None,
-        thinking: thinking_budget.map(|budget_tokens| ThinkingConfig {
-            kind: "enabled",
-            budget_tokens,
-        }),
+        thinking,
+        output_config,
         stream: true,
     }
 }
@@ -1125,6 +1160,53 @@ mod tests {
         let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
         assert_eq!(budget, 8000);
         assert_eq!(body["max_tokens"], 16000);
+    }
+
+    #[test]
+    fn deepseek_messages_sends_explicit_thinking_and_output_config_effort() {
+        let model: ModelConfig = serde_json::from_str(
+            r#"{"id":"deepseek-flash","reasoning":true,"max_tokens":64000,"thinking_levels":["low","high","max"]}"#,
+        )
+        .unwrap();
+        let provider: Provider = serde_json::from_str(
+            r#"{"name":"ds","api":"messages","base_url":"https://api.deepseek.com/anthropic"}"#,
+        )
+        .unwrap();
+        let messages = vec![Message::user_text("hi")];
+
+        let enabled = serde_json::to_value(build_request(&Request {
+            model: &model,
+            provider: &provider,
+            messages: &messages,
+            tools: &[],
+            level: "max",
+            session_id: "s",
+            cache_hints: false,
+        }))
+        .unwrap();
+        assert_eq!(enabled["thinking"], serde_json::json!({"type": "enabled"}));
+        assert_eq!(
+            enabled["output_config"],
+            serde_json::json!({"effort": "max"})
+        );
+
+        let mut non_reasoning = model;
+        non_reasoning.reasoning = false;
+        let disabled = serde_json::to_value(build_request(&Request {
+            model: &non_reasoning,
+            provider: &provider,
+            messages: &messages,
+            tools: &[],
+            level: "high",
+            session_id: "s",
+            cache_hints: false,
+        }))
+        .unwrap();
+        assert_eq!(
+            disabled["thinking"],
+            serde_json::json!({"type": "disabled"})
+        );
+        assert!(disabled.get("output_config").is_none());
     }
 
     #[test]

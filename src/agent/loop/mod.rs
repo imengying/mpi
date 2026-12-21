@@ -581,6 +581,7 @@ fn apply_delta(screen: &mut Screen, delta: Delta) {
         Delta::Thinking(text) => screen.push_thinking(&text),
         Delta::Notice(text) => screen.push_lines(ui_compact::note(&text)),
         Delta::Retry(retry) => {
+            screen.begin_stream();
             screen.set_working(&format!("请求重试 {}/{}", retry.attempt, retry.limit))
         }
     }
@@ -913,5 +914,27 @@ mod tests {
             policy::configured_dialect(&config.shell.path),
             policy::Dialect::Bash
         );
+    }
+
+    #[test]
+    fn retry_delta_clears_stale_thinking_preview() {
+        let mut screen = Screen::new();
+        screen.begin_stream();
+        apply_delta(&mut screen, Delta::Thinking("旧思考".into()));
+        apply_delta(
+            &mut screen,
+            Delta::Retry(llm::RetryDiagnostic {
+                attempt: 1,
+                limit: 2,
+                delay_ms: 500,
+                kind: "empty_response".into(),
+                error: "empty".into(),
+            }),
+        );
+        apply_delta(&mut screen, Delta::Thinking("新思考".into()));
+        apply_delta(&mut screen, Delta::Text("新正文".into()));
+        let (answer, thinking) = screen.end_stream();
+        assert_eq!(answer, "新正文");
+        assert_eq!(thinking, "新思考");
     }
 }

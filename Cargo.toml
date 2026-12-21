@@ -16,19 +16,19 @@ path = "src/main.rs"
 [dependencies]
 # `time` is for the working spinner: it advances the frame while a request or a command
 # blocks, which is exactly when no other event arrives to redraw on.
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "fs", "sync", "signal", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "process", "fs", "sync", "signal", "time"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "http2", "rustls", "charset"] }
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 dirs = "7.0.0"
 unicode-width = "0.2.3"
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 pulldown-cmark = { version = "0.13.6", default-features = false }
-similar = "3.2.1"
+similar = "3.3.0"
 uuid = { version = "1.29.3", features = ["v7"] }
 # Clipboard image input. Pixels are re-encoded as PNG; a JPEG/TIFF stack is never
 # on this path, so the encoder is `png` rather than `image`.

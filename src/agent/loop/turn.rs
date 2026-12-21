@@ -6,10 +6,10 @@ impl Agent {
     fn append_user_input(
         &mut self,
         input: &str,
-        images: Vec<crate::image_input::PastedImage>,
+        images: &[crate::image_input::PastedImage],
     ) -> anyhow::Result<()> {
         self.screen.push_lines(ui_compact::user_lines(input));
-        for image in &images {
+        for image in images {
             self.screen.push_lines(ui_compact::note_lines(
                 &image.label(),
                 crate::ui::screen::Style::new(Color::Magenta),
@@ -29,7 +29,7 @@ impl Agent {
 
     pub(super) fn accept_steering(&mut self) -> anyhow::Result<()> {
         for item in self.screen.take_steering() {
-            self.append_user_input(&item.text, item.images)?;
+            self.append_user_input(&item.text, &item.images)?;
             self.retry.reset();
         }
         Ok(())
@@ -45,7 +45,7 @@ impl Agent {
         input: &str,
         images: Vec<crate::image_input::PastedImage>,
     ) -> anyhow::Result<()> {
-        self.append_user_input(input, images)?;
+        self.append_user_input(input, &images)?;
         // Record the model and level this turn is about to run with, so resuming the session
         // continues with the model the user chose rather than the one the session happened to
         // be created with. It is written per turn because the choice can change between them:
@@ -173,16 +173,20 @@ impl Agent {
         // token yet is exactly when the spinner matters.
         let (sender, mut deltas) = tokio::sync::mpsc::unbounded_channel::<Delta>();
         let mut retries = Vec::new();
-        let outcome = {
+        // Overall time includes retries. Only the final attempt contributes to decode speed.
+        let started = std::time::Instant::now();
+        let mut first_token = None;
+        let mut result = None;
+        {
             let mut sink = |delta: Delta| {
                 if let Delta::Retry(retry) = &delta {
+                    first_token = None;
                     retries.push(retry.clone());
+                } else if first_token.is_none() && delta.carries_output() {
+                    first_token = Some(started.elapsed());
                 }
                 let _ = sender.send(delta);
             };
-            // Timed around the whole stream, retries included: this is the wait the user
-            // actually sat through, and the number worth comparing between providers.
-            let started = std::time::Instant::now();
             // The HTTP handle is shared; UI commands may change agent state while streaming.
             let client = self.client.clone();
             let stream = client.stream(&request, &mut sink);
@@ -192,12 +196,6 @@ impl Agent {
             // tokens already received stay on screen: the user asked for the turn to stop,
             // not for what the model already said to be thrown away.
             let mut stop_requested = false;
-            let mut result = None;
-            // Taken from the first generated token rather than from the first delta: a notice
-            // is the harness speaking, and a hosted search can start seconds before the model
-            // says anything. Measuring from the first poll instead would fold the prefill into
-            // the decode rate and report a speed the model never ran at.
-            let mut first_token: Option<std::time::Duration> = None;
             loop {
                 // Keep the input line alive while the answer arrives. The user types into
                 // the composer as they read; Enter there queues the message rather than
@@ -215,9 +213,6 @@ impl Agent {
                     // of tokens costs one redraw rather than one per token.
                     biased;
                     Some(delta) = deltas.recv() => {
-                        if first_token.is_none() && delta.carries_output() {
-                            first_token = Some(started.elapsed());
-                        }
                         apply_deltas(&mut self.screen, delta, &mut deltas);
                     }
                     _ = ticker.tick() => self.screen.tick_working(),
@@ -228,11 +223,11 @@ impl Agent {
                 }
             }
             drain_deltas(&mut self.screen, &mut deltas);
-            TurnOutcome {
-                result: result.map(|result| result.map(llm::Completion::checked)),
-                elapsed: started.elapsed(),
-                first_token,
-            }
+        }
+        let outcome = TurnOutcome {
+            result: result.map(|result| result.map(llm::Completion::checked)),
+            elapsed: started.elapsed(),
+            first_token,
         };
         self.streaming = false;
         self.screen.set_working(WORKING_LABEL);
@@ -381,7 +376,11 @@ impl Agent {
         // A max-token finish is terminal, as in harness: preserve the partial output,
         // but do not invent another user turn or execute a potentially cut tool call.
         if completion.stop_reason == StopReason::Length {
-            // The persisted stop reason becomes a model-only notice on the next request.
+            if completion.text().trim().is_empty() {
+                self.screen.push_lines(ui_compact::warning(
+                    "已达到输出上限，未生成正文。请调低思考级别或增大 max_tokens。",
+                ));
+            }
             return Ok(TurnEnd::Done);
         }
         let calls = completion.tool_calls();
@@ -408,6 +407,29 @@ mod tests {
     use super::*;
     use std::io::{BufRead, Read, Write};
 
+    fn read_http_request(socket: &std::net::TcpStream) -> Vec<u8> {
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        body
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn premature_eof_and_transport_failures_preserve_prose_without_executing_tools() {
         for failure in ["eof", "transport", "in-band", "decode"] {
@@ -415,24 +437,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let server = std::thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
-                socket
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse::<usize>().unwrap();
-                    }
-                }
-                reader.read_exact(&mut vec![0; length]).unwrap();
+                read_http_request(&socket);
                 let thinking = serde_json::json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"保留思考"});
                 let text = serde_json::json!({"type":"response.output_text.delta","output_index":1,"delta":"保留正文"});
                 let item = serde_json::json!({"type":"response.output_item.added","output_index":2,"item":{
@@ -515,25 +520,7 @@ mod tests {
                     }
                 };
                 socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse::<usize>().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
+                let body = read_http_request(&socket);
                 requests.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
                 let text = serde_json::json!({"type":"response.output_text.delta","output_index":0,"delta":"第一部分"});
                 let call = serde_json::json!({"type":"response.output_item.added","output_index":1,"item":{
@@ -613,6 +600,84 @@ mod tests {
             agent.level, level,
             "do not silently downgrade the selected effort"
         );
+        drop(agent);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn thinking_only_retry_clears_stale_preview_and_keeps_only_the_successful_message() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let responses = [
+                // 1. Truncated mid-frame after thinking only -> stream retry 1
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"丢弃的思考1\"}\n\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"",
+                // 2. Completed with thinking only, no text or tools -> stream retry 2 (empty_response)
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"丢弃的思考2\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"丢弃的思考2\"}]}]}}\n\n",
+                // 3. Final attempt delivers prose only inside `response.completed.output`
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"最终思考\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":10},\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"最终思考\"}]},{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"m1\",\"content\":[{\"type\":\"output_text\",\"text\":\"真正回复\"}]}]}}\n\n",
+            ];
+            for body in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                let req_body = read_http_request(&socket);
+                requests.push(String::from_utf8_lossy(&req_body).into_owned());
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                socket.flush().unwrap();
+            }
+            requests
+        });
+
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "providers":[{
+                "name":"test",
+                "api":"responses",
+                "base_url":format!("http://{address}/v1"),
+                "api_key":"local-test",
+                "stream_max_retries":2,
+                "models":[{"id":"m","reasoning":true,"context_window":128000}]
+            }],
+            "default_model":"test/m"
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("pi-retry-recover-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut agent = Agent::new(config, dir.clone(), false).unwrap();
+        agent.client = Client::local_test_client();
+        agent.session = Session::create_in(&dir, &dir, "test/m").unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            agent.run_turn_with_images("测试恢复", Vec::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|r| r == &requests[0]));
+
+        let assistants: Vec<_> = agent
+            .session
+            .context_messages()
+            .into_iter()
+            .filter(|m| matches!(m, Message::Assistant { .. }))
+            .collect();
+        assert_eq!(assistants.len(), 1);
+        assert_eq!(assistants[0].text(), "真正回复");
+        assert_eq!(assistants[0].thinking(), "最终思考");
+        assert!(agent.session.records().iter().any(|record| matches!(
+            record,
+            crate::agent::session::Record::RequestEnd { outcome, retries, error: None, .. }
+                if outcome == "success"
+                    && retries.len() == 2
+                    && retries[0].kind == "decode"
+                    && retries[1].kind == "empty_response"
+        )));
         drop(agent);
         std::fs::remove_dir_all(dir).unwrap();
     }

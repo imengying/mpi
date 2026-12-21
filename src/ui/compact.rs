@@ -224,7 +224,7 @@ fn tool_block_inner(
             // render a diff, and a hardcoded 修改 made a live write read differently from the
             // same write on the next resume.
             lines.push(Line::spans(vec![
-                mark_span.clone(),
+                mark_span,
                 Span::plain(" "),
                 Span::plain(crate::tools::verb_for(name)),
                 Span::plain(" "),
@@ -245,7 +245,7 @@ fn tool_block_inner(
         Display::File { verb, path } => {
             let batch_path = batch_path_label(arguments);
             let mut header = vec![
-                mark_span.clone(),
+                mark_span,
                 Span::plain(" "),
                 Span::plain(*verb),
                 Span::plain(" "),
@@ -275,7 +275,7 @@ fn tool_block_inner(
         }
         Display::None => {
             lines.push(Line::spans(vec![
-                mark_span.clone(),
+                mark_span,
                 Span::plain(format!(" {name}")),
             ]));
             lines.extend(plain_text_lines(&body, Style::plain()));

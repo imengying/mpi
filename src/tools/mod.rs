@@ -253,7 +253,7 @@ pub async fn execute(
         // constructor leaves the display empty, so the block fell back to the bare tool name
         // — the live view said `× read` where the resumed one said `× 读取 nope.rs`, for the
         // same call.
-        .unwrap_or_else(|err| ToolOutput::error_for(name, arguments, err.to_string()))
+        .unwrap_or_else(|err| ToolOutput::error_for(name, arguments, err))
         .budget()
         .timed(elapsed)
 }

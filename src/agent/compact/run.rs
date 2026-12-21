@@ -90,14 +90,11 @@ pub fn detect_overflow(
     if completion.stop_reason == StopReason::Error {
         return None;
     }
-    let prompt_tokens =
-        completion.usage.input + completion.usage.cache_read + completion.usage.cache_write;
     if let Some(window) = context_window
-        && window > 0
-        && prompt_tokens > window
+        && completion.usage.exceeds_window(window)
     {
         return Some(OverflowSignal::SilentOverflow {
-            prompt_tokens,
+            prompt_tokens: completion.usage.prompt_tokens(),
             context_window: window,
         });
     }

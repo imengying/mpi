@@ -98,7 +98,7 @@ pi 没有内置模型目录，也不会去猜。没配置 providers 会直接报
 | `api` | `messages` 或 `responses` |
 | `base_url` | 缺省按 `api` 取官方地址；任意 OpenAI 兼容网关直接写它即可 |
 | `request_max_retries` | 请求失败后的重试次数，默认 5，范围 0–20 |
-| `stream_max_retries` | 流中断且尚无输出时的重试次数，默认 2，范围 0–20 |
+| `stream_max_retries` | 流在正文输出前中断、空闲超时或返回空回复时的重试次数，默认 2，范围 0–20 |
 | `stream_idle_timeout_ms` | 等待响应及相邻数据块的超时，默认 300000，范围 1–3600000 |
 | `api_key_env` | 读哪个环境变量取 key，缺省为 `<PROVIDER>_API_KEY` |
 | `api_key` | 直接写 key（不推荐）；两者都缺时请求会报错 |
@@ -139,8 +139,8 @@ pi 没有内置模型目录，也不会去猜。没配置 providers 会直接报
 | `messages` | Anthropic 官方或兼容 Messages 的服务 |
 
 `responses` 会以 `store: false` 发送，会话只在本地存一份，服务端不留档；
-推理摘要以 `encrypted_content` 原样回放，且只在**同一个 provider 与模型**下回放——
-中途 `/model` 换了模型，旧的推理块会被丢掉而不是发给不认识它的上游。
+推理按上游返回的格式原样回放（明文 `reasoning_text` 或带 `encrypted_content` 的摘要），
+且只在**同一个 provider 与模型**下回放——中途 `/model` 换了模型，旧的推理块会被丢掉而不是发给不认识它的上游。
 模型自己跑的搜索也是这样：`web_search_call` 整段存下来、原样放回去，pi 不执行、
 也不另造一条工具结果。Anthropic 的 `pause_turn` 同样是把这条助手消息再提交一次。
 
@@ -458,8 +458,10 @@ column lscpu seq` 这类探查命令也放行——它们改不了任何东西�
 
 ## 网络重试
 
-请求发送失败或返回 5xx 时，按 provider 的 `request_max_retries` 重试；流在完成事件之前断开或空闲超时，按 `stream_max_retries` 重试。
-两个预算独立，均只在没有正文或思考输出时生效。429 和其他 4xx 直接返回。退避从 0.5 秒翻倍，单次最多 60 秒；流式请求还会遵守 5xx 的 `Retry-After`。
+请求发送失败或返回 5xx 时，按 provider 的 `request_max_retries` 重试；流在完成事件之前断开、空闲超时，
+或正常结束却没有任何正文与工具调用时，按 `stream_max_retries` 重试。
+两个预算独立，均只在尚未输出正文、且未触发服务端托管工具时生效；纯思考预览属于临时展示，重试前会清空。
+429 和其他 4xx 直接返回。退避从 0.5 秒翻倍，单次最多 60 秒；流式请求还会遵守 5xx 的 `Retry-After`。
 重试只在状态区显示 `请求重试 N/M`。已收到的部分回答保留，未确认完成的工具调用不会执行。
 
 收到 Responses 的终止事件或 Messages 的 `message_stop` / `error` 就结束读取，无需等待 HTTP 连接关闭。
@@ -510,9 +512,10 @@ column lscpu seq` 这类探查命令也放行——它们改不了任何东西�
 截断响应中的工具调用不会执行，需要模型重新完整发出。Anthropic 的 `max_tokens` 包含推理和正文，
 不再重复扣除推理预算。SSE 按完整事件解码，支持跨网络分块的中文及 CRLF 分隔。
 
-DeepSeek 使用 `thinking.type` 和 `reasoning_effort` 控制思考，不发送未经支持的
-`thinking_token_budget`。带工具的对话会完整回传历史推理，包括前一用户轮的推理；
-普通对话不会为了缩短请求而丢掉它；模型配置关闭思考时显式发送 `thinking.type: disabled`。
+DeepSeek 官方接口支持 Responses（`https://api.deepseek.com`）与 Messages（`https://api.deepseek.com/anthropic`）：
+Responses 通过 `reasoning.effort`（关闭思考时显式传 `none`）控制思考并按 `reasoning_text` 回传明文推理，
+Messages 通过 `thinking.type` 与 `output_config.effort` 控制思考，关闭思考时显式发送 `thinking.type: disabled`。
+带工具的对话会完整回传历史推理，包括前一用户轮的推理；普通对话不会为了缩短请求而丢掉它。
 发送对话前检查工具调用和结果是否一一配对，缺失、重复或名称不匹配时直接报告，避免发送破损历史。
 
 新会话按项目原设计，默认取模型可用等级列表的第一项；你可以通过 `/model` 自行调整。

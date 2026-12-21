@@ -80,13 +80,12 @@ fn the_system_message_and_tools_are_identical_between_turns() {
         Message::assistant_text("first answer"),
         Message::user_text("second question"),
     ];
-    let tools_ref: Vec<ToolSpec> = tools.clone();
     let body = |messages: &[Message]| {
         let request = Request {
             model: &model,
             provider: &provider,
             messages,
-            tools: &tools_ref,
+            tools: &tools,
             level: "high",
             session_id: "session-id",
             cache_hints: true,
@@ -261,7 +260,7 @@ fn the_environment_block_is_a_message_not_the_system_prompt() {
         Message::System {
             content: SYSTEM.into(),
         },
-        Message::user_text(block.clone()),
+        Message::user_text(block),
     ];
     let (model, provider) = fixtures();
     let body = body_of(&messages, &model, &provider);
@@ -447,7 +446,7 @@ fn a_summary_budget_counts_replayed_thinking_on_every_protocol() {
         Message::user_text("第一项任务"),
         Message::Assistant {
             content: vec![Block::Thinking {
-                thinking: draft.clone(),
+                thinking: draft,
                 signature: None,
             }],
             stop_reason: Some(StopReason::ToolUse),

@@ -118,7 +118,7 @@ impl PanelState {
             lines.push(row(line, false, &|text| theme.fg(Color::Text, text)));
         }
         if divider {
-            lines.push(rule.clone());
+            lines.push(rule);
         }
         let choice = |label: &str, selected: bool| -> String {
             let marker = if selected { "› " } else { "  " };

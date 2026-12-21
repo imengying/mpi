@@ -228,7 +228,7 @@ fn stats_line(state: &FooterState, theme: &Theme, width: usize) -> Line {
     let with_rate = {
         let mut fields = fields.clone();
         fields.push(Span::new("   ", Style::plain()));
-        fields.push(Span::new(rate.clone(), usage));
+        fields.push(Span::new(rate, usage));
         fields
     };
     let gauge = Span::new(context_text.clone(), Style::new(context_color));
@@ -238,16 +238,16 @@ fn stats_line(state: &FooterState, theme: &Theme, width: usize) -> Line {
     let mut spans = if joined(&with_rate) + 4 <= width {
         let mut fields = with_rate;
         fields.push(Span::new("   ", Style::plain()));
-        fields.push(gauge.clone());
+        fields.push(gauge);
         fields
     } else if joined(&fields) + 4 <= width {
         fields.push(Span::new("   ", Style::plain()));
-        fields.push(gauge.clone());
+        fields.push(gauge);
         fields
     } else {
         // Nothing but the gauge fits. The context count is the one field the user cannot read
         // anywhere else on screen, so it is what survives.
-        vec![gauge.clone()]
+        vec![gauge]
     };
     let mut left_width = spans_width(&spans);
 

@@ -295,7 +295,7 @@ impl Session {
             stop_reason,
             timestamp: now(),
         };
-        self.append(record, id.clone())?;
+        self.append(record, id)?;
         if let Some(usage) = usage {
             self.last_usage = Some(usage);
             self.last_usage_index = Some(self.records.len() - 1);

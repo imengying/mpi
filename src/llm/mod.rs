@@ -459,6 +459,8 @@ pub enum LlmError {
     Api { status: u16, message: String },
     #[error("响应解析失败：{0}")]
     Decode(String),
+    #[error("上游响应已结束，但没有返回正文或工具调用")]
+    EmptyResponse,
     #[error("provider「{0}」没有可用的 API key（设置对应环境变量或配置 api_key）")]
     MissingKey(String),
     #[error("provider「{0}」的 api「{1}」无法识别")]
@@ -471,6 +473,7 @@ impl LlmError {
             Self::Transport(_) => "transport",
             Self::Api { .. } => "http",
             Self::Decode(_) => "decode",
+            Self::EmptyResponse => "empty_response",
             Self::MissingKey(_) | Self::UnknownApi(_, _) => "configuration",
         }
     }

@@ -6,9 +6,8 @@
 //! * The conversation is a flat `input` list of items — a tool result is its own
 //!   `function_call_output` item rather than a message with a role — so one historical
 //!   message can expand to several items.
-//! * Reasoning arrives as a `reasoning` item with an opaque `encrypted_content`, and
-//!   `store: false` means the server keeps nothing: the item has to be replayed by the
-//!   client on the next turn or the model loses its own train of thought.
+//! * A stateless request replays reasoning in the format the server returned, either
+//!   plain reasoning content or a summary with an optional encrypted payload.
 //!
 //! Struct field order keeps the request prefix stable between turns for prompt caching.
 
@@ -353,10 +352,18 @@ pub fn build_request(req: &Request<'_>, stream: bool) -> ResponsesRequest {
         tools.push(ToolDef::Hosted { kind: "web_search" });
     }
 
-    let reasoning = plan.effort.map(|effort| Reasoning {
-        effort,
-        summary: Some("auto"),
-    });
+    let reasoning = if compat.deepseek_responses {
+        // DeepSeek defaults to high effort when the field is absent.
+        Some(Reasoning {
+            effort: plan.effort.unwrap_or_else(|| "none".into()),
+            summary: None,
+        })
+    } else {
+        plan.effort.map(|effort| Reasoning {
+            effort,
+            summary: Some("auto"),
+        })
+    };
 
     ResponsesRequest {
         model: model.id.clone(),
@@ -365,12 +372,13 @@ pub fn build_request(req: &Request<'_>, stream: bool) -> ResponsesRequest {
         tools,
         tool_choice: (!req.tools.is_empty() || model.search).then_some("auto"),
         max_output_tokens: Some(max_tokens.max(MIN_OUTPUT_TOKENS)),
-        reasoning: reasoning.clone(),
+        reasoning,
         temperature: sampling.and_then(|params| params.temperature),
         top_p: sampling.and_then(|params| params.top_p),
         store: false,
-        prompt_cache_key: req.cache_hints.then(|| req.session_id.to_string()),
-        include: (reasoning.is_some() || model.reasoning)
+        prompt_cache_key: (req.cache_hints && !compat.deepseek_responses)
+            .then(|| req.session_id.to_string()),
+        include: (model.reasoning && !compat.deepseek_responses)
             .then(|| vec!["reasoning.encrypted_content"]),
         stream,
     }
@@ -391,16 +399,43 @@ fn reasoning_item(
     if stored.provider != provider.base_url || stored.model != model.id {
         return None;
     }
-    Some(InputItem {
+    let mut item = InputItem {
         kind: Some("reasoning"),
         id: stored.id,
-        summary: Some(vec![SummaryPart {
-            kind: "summary_text".into(),
-            text: thinking.to_string(),
-        }]),
         encrypted_content: stored.encrypted_content,
         ..InputItem::empty()
-    })
+    };
+    match stored.format {
+        ReasoningFormat::Content => {
+            item.content = Some(if thinking.is_empty() {
+                Vec::new()
+            } else {
+                vec![ContentPart::Text {
+                    kind: "reasoning_text",
+                    text: thinking.to_string(),
+                }]
+            });
+        }
+        ReasoningFormat::Summary => {
+            item.summary = Some(if thinking.is_empty() {
+                Vec::new()
+            } else {
+                vec![SummaryPart {
+                    kind: "summary_text".into(),
+                    text: thinking.to_string(),
+                }]
+            });
+        }
+    }
+    Some(item)
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReasoningFormat {
+    #[default]
+    Summary,
+    Content,
 }
 
 /// What a thinking block carries in its `signature` field for this provider.
@@ -414,6 +449,7 @@ fn reasoning_item(
 /// tell at a glance that it is not theirs to send (see `anthropic`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredReasoning {
+    format: ReasoningFormat,
     /// The provider (`base_url` is what decides where encrypted content can be read back).
     #[serde(default)]
     provider: String,
@@ -628,6 +664,7 @@ struct Slot {
     id: Option<String>,
     /// Text of a message item, or the accumulated summary of a reasoning item.
     text: String,
+    reasoning_format: ReasoningFormat,
     /// Streaming tool-call arguments, before they parse.
     arguments: String,
     call_id: Option<String>,
@@ -642,6 +679,23 @@ struct Slot {
 }
 
 impl Slot {
+    fn matches_item(&self, item: &Item) -> bool {
+        self.kind
+            .as_ref()
+            .zip(item.kind.as_ref())
+            .is_none_or(|(a, b)| a == b)
+            && self
+                .id
+                .as_ref()
+                .zip(item.id.as_ref())
+                .is_none_or(|(a, b)| a == b)
+            && self
+                .call_id
+                .as_ref()
+                .zip(item.call_id.as_ref())
+                .is_none_or(|(a, b)| a == b)
+    }
+
     /// Completed items can supply text that was not sent as deltas.
     fn complete_text(&mut self, text: String, on_delta: &mut dyn FnMut(Delta)) {
         if let Some(missing) = text.strip_prefix(&self.text)
@@ -678,26 +732,10 @@ impl Assembler {
 
     fn apply(&mut self, event: StreamEvent, on_delta: &mut dyn FnMut(Delta)) {
         match event.kind.as_str() {
-            "response.output_item.added" => {
-                let index = event.output_index.unwrap_or(self.items.len());
+            "response.output_item.added" | "response.output_item.done" => {
                 if let Some(item) = event.item {
-                    let search = item.kind.as_deref().is_some_and(is_search_call);
-                    let raw = search.then(|| serde_json::to_value(&item).ok()).flatten();
-                    {
-                        let slot = self.slot(index);
-                        slot.kind = item.kind;
-                        slot.id = item.id;
-                        slot.call_id = item.call_id;
-                        slot.name = item.name;
-                        slot.arguments = item.arguments.unwrap_or_default();
-                        slot.encrypted_content = item.encrypted_content;
-                        slot.status = item.status;
-                        slot.action = item.action;
-                        slot.raw = raw.or(slot.raw.take());
-                    }
-                    if search {
-                        self.note_search(on_delta);
-                    }
+                    let index = event.output_index.unwrap_or(self.items.len());
+                    self.merge_item(index, item, on_delta);
                 }
             }
             "response.output_text.delta" | "response.refusal.delta" => {
@@ -711,8 +749,6 @@ impl Assembler {
                     on_delta(Delta::Text(delta));
                 }
             }
-            // The raw chain of thought is not returned by default, but a gateway that
-            // supports it streams here rather than in the summary channel.
             "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
                 if let Some(delta) = event.delta
                     && !delta.is_empty()
@@ -720,6 +756,9 @@ impl Assembler {
                     let index = event.output_index.unwrap_or(0);
                     let slot = self.slot(index);
                     slot.kind.get_or_insert_with(|| "reasoning".into());
+                    if event.kind == "response.reasoning_text.delta" {
+                        slot.reasoning_format = ReasoningFormat::Content;
+                    }
                     slot.text.push_str(&delta);
                     on_delta(Delta::Thinking(delta));
                 }
@@ -755,65 +794,6 @@ impl Assembler {
                     }
                 }
             }
-            // A message item may also arrive whole, without any delta events.
-            "response.output_item.done" => {
-                let index = event.output_index.unwrap_or(self.items.len());
-                if let Some(item) = event.item {
-                    let search = item.kind.as_deref().is_some_and(is_search_call);
-                    let raw = search.then(|| serde_json::to_value(&item).ok()).flatten();
-                    let mut citations = Vec::new();
-                    if let Some(content) = &item.content {
-                        for part in content {
-                            citations.extend(part.annotations.iter().filter_map(Annotation::cite));
-                        }
-                    }
-                    let slot = self.slot(index);
-                    slot.kind = item.kind.or(slot.kind.take());
-                    slot.id = item.id.or(slot.id.take());
-                    slot.call_id = item.call_id.or(slot.call_id.take());
-                    slot.name = item.name.or(slot.name.take());
-                    if let Some(arguments) = item.arguments
-                        && !arguments.is_empty()
-                    {
-                        slot.arguments = arguments;
-                    }
-                    if let Some(encrypted) = item.encrypted_content {
-                        slot.encrypted_content = Some(encrypted);
-                    }
-                    if item.status.is_some() {
-                        slot.status = item.status;
-                    }
-                    if item.action.is_some() {
-                        slot.action = item.action;
-                    }
-                    if raw.is_some() {
-                        slot.raw = raw;
-                    }
-                    if !citations.is_empty() {
-                        slot.citations = citations;
-                    }
-                    if let Some(summary) = item.summary {
-                        let joined = summary
-                            .iter()
-                            .map(|part| part.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n\n");
-                        if !joined.is_empty() {
-                            slot.complete_text(joined, on_delta);
-                        }
-                    }
-                    if let Some(content) = item.content {
-                        let text: String = content.iter().filter_map(ItemContent::body).collect();
-                        if !text.is_empty() {
-                            slot.complete_text(text, on_delta);
-                        }
-                    }
-                    let announce = slot.kind.as_deref().is_some_and(is_search_call);
-                    if announce {
-                        self.note_search(on_delta);
-                    }
-                }
-            }
             "response.completed" | "response.incomplete" => {
                 self.saw_terminal = true;
                 self.stop_reason = Some(
@@ -825,12 +805,15 @@ impl Assembler {
                     .into(),
                 );
                 if let Some(body) = event.response {
-                    self.finish_body(body);
+                    self.finish_body(body, on_delta);
                 }
             }
             "response.failed" => {
                 self.saw_terminal = true;
                 let body = event.response;
+                if let Some(usage) = body.as_ref().and_then(|body| body.usage.as_ref()) {
+                    self.set_usage(usage);
+                }
                 let message = body
                     .as_ref()
                     .and_then(|body| body.error.as_ref())
@@ -857,26 +840,99 @@ impl Assembler {
         }
     }
 
-    fn finish_body(&mut self, body: FullResponse) {
+    fn merge_item(&mut self, index: usize, item: Item, on_delta: &mut dyn FnMut(Delta)) {
+        let search = item
+            .kind
+            .as_deref()
+            .or_else(|| self.items.get(index).and_then(|slot| slot.kind.as_deref()))
+            .is_some_and(is_search_call);
+        let raw = search.then(|| serde_json::to_value(&item).ok()).flatten();
+        let slot = self.slot(index);
+        slot.kind = item.kind.or(slot.kind.take());
+        slot.id = item.id.or(slot.id.take());
+        slot.call_id = item.call_id.or(slot.call_id.take());
+        slot.name = item.name.or(slot.name.take());
+        if let Some(arguments) = item.arguments.filter(|args| !args.is_empty()) {
+            slot.arguments = arguments;
+        }
+        slot.encrypted_content = item.encrypted_content.or(slot.encrypted_content.take());
+        slot.status = item.status.or(slot.status.take());
+        slot.action = item.action.or(slot.action.take());
+        if search {
+            if let Some(raw) = raw {
+                slot.raw = Some(raw);
+            }
+            self.note_search(on_delta);
+            return;
+        }
+
+        let parts = item.content.unwrap_or_default();
+        let citations: Vec<_> = parts
+            .iter()
+            .flat_map(|p| p.annotations.iter().filter_map(Annotation::cite))
+            .collect();
+        if !citations.is_empty() {
+            slot.citations = citations;
+        }
+        let mut text: String = parts.iter().filter_map(ItemContent::body).collect();
+        if slot.kind.as_deref() == Some("reasoning") {
+            if parts.iter().any(|p| p.kind == "reasoning_text") {
+                slot.reasoning_format = ReasoningFormat::Content;
+            } else if !matches!(slot.reasoning_format, ReasoningFormat::Content)
+                && let Some(summary) = item.summary
+            {
+                text = summary
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+            }
+        }
+        if !text.is_empty() {
+            slot.complete_text(text, on_delta);
+        }
+    }
+
+    fn finish_body(&mut self, body: FullResponse, on_delta: &mut dyn FnMut(Delta)) {
         if let Some(usage) = &body.usage {
             self.set_usage(usage);
         }
-        // A reasoning item's encrypted payload arrives with the terminal response for some
-        // gateways; without it the next turn could not replay the item, so it is backfilled
-        // from here rather than assumed to have come with the item.
-        for item in &body.output {
-            if item.kind.as_deref() != Some("reasoning") {
-                continue;
+        if let Some(error) = body.error {
+            self.error = Some(error.describe());
+        }
+        // Some gateways omit earlier items from the final array. Match against the
+        // pre-final slots once each: prefer stable IDs, then same position, then an
+        // anonymous streamed slot of the same kind; never collide with newly appended items.
+        let streamed = self.items.len();
+        let mut matched = vec![false; streamed];
+        for (position, item) in body.output.into_iter().enumerate() {
+            let index = (0..streamed)
+                .find(|&i| {
+                    !matched[i]
+                        && (item.id.is_some() && item.id == self.items[i].id
+                            || item.call_id.is_some() && item.call_id == self.items[i].call_id)
+                        && self.items[i].matches_item(&item)
+                })
+                .or_else(|| {
+                    (position < streamed
+                        && !matched[position]
+                        && self.items[position].matches_item(&item))
+                    .then_some(position)
+                })
+                .or_else(|| {
+                    (0..streamed).find(|&i| {
+                        !matched[i]
+                            && self.items[i].kind.is_some()
+                            && self.items[i].id.is_none()
+                            && self.items[i].call_id.is_none()
+                            && self.items[i].matches_item(&item)
+                    })
+                })
+                .unwrap_or(self.items.len());
+            if index < streamed {
+                matched[index] = true;
             }
-            let id = item.id.as_deref();
-            if let Some(slot) = self
-                .items
-                .iter_mut()
-                .find(|slot| slot.kind.as_deref() == Some("reasoning") && slot.id.as_deref() == id)
-                && slot.encrypted_content.is_none()
-            {
-                slot.encrypted_content = item.encrypted_content.clone();
-            }
+            self.merge_item(index, item, on_delta);
         }
         self.stop_reason = Some(body.status.unwrap_or_else(|| {
             self.stop_reason
@@ -924,12 +980,13 @@ impl Assembler {
                     });
                 }
                 "reasoning" => {
-                    if slot.text.trim().is_empty() {
+                    if slot.text.trim().is_empty() && slot.encrypted_content.is_none() {
                         continue;
                     }
                     // The signature is the item itself, in the shape the server will accept
                     // back, plus where it came from; see `reasoning_item`.
                     let stored = StoredReasoning {
+                        format: slot.reasoning_format,
                         provider: self.provider.clone(),
                         model: self.model.clone(),
                         id: slot.id,
@@ -1014,7 +1071,11 @@ impl Assembler {
         let missing_call = self.items.iter().any(|slot| {
             slot.kind.as_deref() == Some("function_call")
                 && (slot.call_id.as_deref().is_none_or(str::is_empty)
-                    || slot.name.as_deref().is_none_or(str::is_empty))
+                    || slot.name.as_deref().is_none_or(str::is_empty)
+                    || slot
+                        .status
+                        .as_deref()
+                        .is_some_and(|status| status != "completed"))
         });
         let incomplete = self.incomplete.clone().or_else(|| {
             self.stop_reason
@@ -1035,7 +1096,7 @@ impl Assembler {
             ));
         }
         if missing_call && completion.stop_reason != StopReason::Length {
-            return completion.failed("流式工具调用缺少 call_id 或名称");
+            return completion.failed("流式工具调用未完成或缺少 call_id 或名称");
         }
         completion.checked()
     }
@@ -1090,29 +1151,8 @@ impl FullResponse {
     ///
     /// The caller supplies the accumulator so the identity a signature is stamped with
     /// (`issued_by`) is set in one place for both paths.
-    pub fn assemble(mut self, mut assembler: Assembler) -> Completion {
-        let mut sink = |_: Delta| {};
-        // The items are fed through the same events the stream would have sent, which keeps
-        // one implementation of "what an item means".
-        for (index, item) in std::mem::take(&mut self.output).into_iter().enumerate() {
-            let event = StreamEvent {
-                kind: "response.output_item.done".into(),
-                item: Some(item),
-                delta: None,
-                arguments: None,
-                output_index: Some(index),
-                response: None,
-                code: None,
-                message: None,
-            };
-            assembler.apply(event, &mut sink);
-        }
-        // A failed non-streaming response has to be reported the same way the stream reports
-        // `response.failed`; the failure is not an HTTP status, it is a body.
-        if let Some(error) = self.error.as_ref() {
-            assembler.error = Some(error.describe());
-        }
-        assembler.finish_body(self);
+    pub fn assemble(self, mut assembler: Assembler) -> Completion {
+        assembler.finish_body(self, &mut |_| {});
         assembler.finish()
     }
 }
@@ -1148,8 +1188,9 @@ mod tests {
     fn signature(id: &str, encrypted: &str) -> String {
         let (model, provider) = fixtures();
         encode_signature(&StoredReasoning {
-            provider: provider.base_url.clone(),
-            model: model.id.clone(),
+            format: ReasoningFormat::Summary,
+            provider: provider.base_url,
+            model: model.id,
             id: Some(id.into()),
             encrypted_content: Some(encrypted.into()),
         })
@@ -1287,6 +1328,7 @@ mod tests {
                 thinking: "because".into(),
                 signature: Some(
                     encode_signature(&StoredReasoning {
+                        format: ReasoningFormat::Summary,
                         provider: "https://elsewhere.example/v1".into(),
                         model: "gpt-5".into(),
                         id: Some("rs_1".into()),
@@ -1308,6 +1350,7 @@ mod tests {
                 thinking: "because".into(),
                 signature: Some(
                     encode_signature(&StoredReasoning {
+                        format: ReasoningFormat::Summary,
                         provider: "https://api.openai.com/v1".into(),
                         model: "gpt-4o".into(),
                         id: Some("rs_1".into()),
@@ -1719,7 +1762,7 @@ mod tests {
             let mut assembler = Assembler::default();
             assembler.issued_by(&provider.base_url, &model.id);
             let response: FullResponse = serde_json::from_value(serde_json::json!({
-                "status":"completed", "output":[item.clone()]
+                "status":"completed", "output":[item]
             }))
             .unwrap();
             let completion = response.assemble(assembler);
@@ -1789,5 +1832,182 @@ mod tests {
         };
         let body = serde_json::to_value(build_request(&req, false)).unwrap();
         assert!(body["input"][0]["output"].is_string(), "{body}");
+    }
+
+    #[test]
+    fn terminal_response_backfills_text_and_multiple_tool_calls_without_duplication() {
+        // Case 1: Only thinking was streamed, and the final `response.completed` carries both
+        // reasoning and the assistant answer (the exact gateway behaviour reproduced locally).
+        let completion = stream(&[
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"x"}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"x"}]},{"type":"message","role":"assistant","id":"m","content":[{"type":"output_text","text":"VISIBLE_CONTROL"}]}]}}"#,
+        ]);
+        assert_eq!(completion.stop_reason, StopReason::Stop);
+        assert_eq!(completion.message.thinking(), "x");
+        assert_eq!(completion.text(), "VISIBLE_CONTROL");
+
+        // Case 2: Streamed thinking in slot 0, and `response.completed.output` omits the
+        // reasoning item and only lists the message (position 0 must not overwrite reasoning).
+        let completion = stream(&[
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"plan"}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","id":"m","content":[{"type":"output_text","text":"final answer"}]}]}}"#,
+        ]);
+        assert_eq!(completion.message.thinking(), "plan");
+        assert_eq!(completion.text(), "final answer");
+
+        // Case 3: Message arrived in both `output_item.done` and `response.completed` — must
+        // emit and retain the prose exactly once.
+        let completion = stream(&[
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"plan"}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","id":"m","content":[{"type":"output_text","text":"once"}]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}]},{"type":"message","role":"assistant","id":"m","content":[{"type":"output_text","text":"once"}]}]}}"#,
+        ]);
+        assert_eq!(completion.message.thinking(), "plan");
+        assert_eq!(completion.text(), "once");
+
+        // Case 4: Multiple tool calls where one streamed and one only appears in
+        // `response.completed`, plus a late message — matched by call_id with no duplicates.
+        let completion = stream(&[
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}"#,
+            r#"{"type":"response.reasoning_text.delta","output_index":0,"delta":"check files"}"#,
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.rs\"}"}}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"completed","arguments":"{\"path\":\"a.rs\"}"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"completed","arguments":"{\"path\":\"a.rs\"}"},{"type":"function_call","id":"fc_2","call_id":"call_2","name":"read","status":"completed","arguments":"{\"path\":\"b.rs\"}"}]}}"#,
+        ]);
+        assert_eq!(completion.stop_reason, StopReason::ToolUse);
+        assert_eq!(completion.message.thinking(), "check files");
+        let calls = completion.tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "call_1");
+        assert_eq!(calls[0].2, serde_json::json!({"path": "a.rs"}));
+        assert_eq!(calls[1].0, "call_2");
+        assert_eq!(calls[1].2, serde_json::json!({"path": "b.rs"}));
+    }
+
+    #[test]
+    fn unfinished_function_call_in_completed_stream_is_rejected() {
+        let mut assembler = Assembler::default();
+        let mut sink = |_: Delta| {};
+        for json in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","status":"in_progress","arguments":"{\"path\":\"a.rs\"}"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+        ] {
+            parse_frame(json)
+                .unwrap()
+                .unwrap()
+                .feed(&mut assembler, &mut sink);
+        }
+        let completion = assembler.finish_stream();
+        assert_eq!(completion.stop_reason, StopReason::Error);
+        assert!(completion.tool_calls().is_empty());
+        assert!(completion.error.as_deref().unwrap().contains("未完成"));
+    }
+
+    #[test]
+    fn encrypted_only_reasoning_and_plaintext_reasoning_replay_in_their_wire_formats() {
+        let (model, provider) = fixtures();
+
+        // Plaintext `reasoning_text` (e.g. DeepSeek Responses) must replay as `content` with
+        // `reasoning_text`, not as `summary`.
+        let mut ds_asm = Assembler::default();
+        ds_asm.issued_by("https://api.deepseek.com", "deepseek-flash");
+        let mut streamed_thinking = String::new();
+        for json in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_ds"}}"#,
+            r#"{"type":"response.reasoning_text.delta","output_index":0,"delta":"step 1"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_ds","content":[{"type":"reasoning_text","text":"step 1"}],"summary":[]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}}"#,
+        ] {
+            parse_frame(json)
+                .unwrap()
+                .unwrap()
+                .feed(&mut ds_asm, &mut |d| {
+                    if let Delta::Thinking(t) = d {
+                        streamed_thinking.push_str(&t);
+                    }
+                });
+        }
+        assert_eq!(streamed_thinking, "step 1");
+        let ds_done = ds_asm.finish_stream();
+        assert_eq!(ds_done.message.thinking(), "step 1");
+        let ds_provider = Provider {
+            name: "ds".into(),
+            api: "responses".into(),
+            base_url: "https://api.deepseek.com".into(),
+            ..Default::default()
+        };
+        let ds_model = ModelConfig {
+            id: "deepseek-flash".into(),
+            reasoning: true,
+            ..Default::default()
+        };
+        let ds_messages = [
+            Message::user_text("hi"),
+            ds_done.message,
+            Message::user_text("next"),
+        ];
+        let ds_body = serde_json::to_value(build_request(
+            &Request {
+                model: &ds_model,
+                provider: &ds_provider,
+                messages: &ds_messages,
+                tools: &[],
+                level: "high",
+                session_id: "s",
+                cache_hints: true,
+            },
+            true,
+        ))
+        .unwrap();
+        assert_eq!(
+            ds_body["input"][1],
+            serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_ds",
+                "content": [{"type": "reasoning_text", "text": "step 1"}]
+            })
+        );
+        assert!(ds_body.get("prompt_cache_key").is_none());
+        assert!(ds_body.get("include").is_none());
+        assert_eq!(ds_body["reasoning"], serde_json::json!({"effort": "high"}));
+
+        // Disabling reasoning on official DeepSeek Responses must send `effort: "none"`.
+        let mut off_model = ds_model;
+        off_model.reasoning = false;
+        let off_body = serde_json::to_value(build_request(
+            &Request {
+                model: &off_model,
+                provider: &ds_provider,
+                messages: &[Message::user_text("hi")],
+                tools: &[],
+                level: "high",
+                session_id: "s",
+                cache_hints: true,
+            },
+            true,
+        ))
+        .unwrap();
+        assert_eq!(off_body["reasoning"], serde_json::json!({"effort": "none"}));
+
+        // Encrypted-only reasoning (empty summary) must survive assembly and replay with
+        // an empty `summary: []` and its `encrypted_content`.
+        let mut enc_asm = Assembler::default();
+        enc_asm.issued_by(&provider.base_url, &model.id);
+        let completion = serde_json::from_str::<FullResponse>(
+            r#"{"status":"completed","output":[{"type":"reasoning","id":"rs_enc","summary":[],"encrypted_content":"opaque"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}"#,
+        )
+        .unwrap()
+        .assemble(enc_asm);
+        let messages = [completion.message];
+        let body = body(&messages, "high");
+        assert_eq!(
+            body["input"][0],
+            serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_enc",
+                "summary": [],
+                "encrypted_content": "opaque"
+            })
+        );
     }
 }

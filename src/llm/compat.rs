@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 /// Resolved provider capabilities. Build with [`Compat::from_base_url`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compat {
+    /// The official DeepSeek Responses endpoint has its own effort and cache defaults.
+    pub deepseek_responses: bool,
+    /// The official DeepSeek Messages endpoint uses explicit `thinking.type` and `output_config.effort`.
+    pub deepseek_messages: bool,
     /// `strict` on a Responses function definition: the endpoint rejects an unknown key, so
     /// this is sent only where the host accepts it.
     pub supports_strict_mode: bool,
@@ -19,6 +23,8 @@ pub struct Compat {
 impl Default for Compat {
     fn default() -> Self {
         Compat {
+            deepseek_responses: false,
+            deepseek_messages: false,
             supports_strict_mode: false,
             send_session_affinity: true,
             supports_long_cache: false,
@@ -34,6 +40,10 @@ impl Compat {
             .as_ref()
             .and_then(|url| url.host_str())
             .unwrap_or_default();
+        compat.deepseek_responses =
+            api == crate::llm::Api::OpenAiResponses && host == "api.deepseek.com";
+        compat.deepseek_messages =
+            api == crate::llm::Api::AnthropicMessages && host == "api.deepseek.com";
         if api == crate::llm::Api::OpenAiResponses && host == "api.openai.com" {
             compat.supports_strict_mode = true;
             compat.supports_long_cache = true;
@@ -82,14 +92,29 @@ mod tests {
             "https://notapi.openai.com/v1",
             "https://api.openai.com.example/v1",
             "https://api.openai.com@proxy.test/v1",
+            "https://notapi.deepseek.com/v1",
+            "https://api.deepseek.com.example/v1",
+            "https://api.deepseek.com@proxy.test/v1",
         ] {
             let compat = Compat::from_base_url(url, Api::OpenAiResponses);
-            assert!(!compat.supports_strict_mode && !compat.supports_long_cache);
+            assert!(
+                !compat.supports_strict_mode
+                    && !compat.supports_long_cache
+                    && !compat.deepseek_responses
+                    && !compat.deepseek_messages
+            );
+            let msg = Compat::from_base_url(url, Api::AnthropicMessages);
+            assert!(!msg.deepseek_responses && !msg.deepseek_messages);
         }
         assert!(
             Compat::from_base_url("https://api.openai.com:443/v1", Api::OpenAiResponses)
                 .supports_strict_mode
         );
+        let ds_resp = Compat::from_base_url("https://api.deepseek.com", Api::OpenAiResponses);
+        assert!(ds_resp.deepseek_responses && !ds_resp.deepseek_messages);
+        let ds_msg =
+            Compat::from_base_url("https://api.deepseek.com/anthropic", Api::AnthropicMessages);
+        assert!(ds_msg.deepseek_messages && !ds_msg.deepseek_responses);
     }
 
     #[test]

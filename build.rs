@@ -16,8 +16,8 @@ use std::env;
 /// trimming, so the shell cannot do it for the job-level `env:`.
 ///
 /// A leading `v` is expected; anything else is left alone rather than guessed at.
-fn normalise(raw: String) -> String {
-    raw.strip_prefix('v').unwrap_or(&raw).to_string()
+fn normalise(raw: &str) -> String {
+    raw.strip_prefix('v').unwrap_or(raw).to_string()
 }
 
 fn main() {
@@ -25,7 +25,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     if let Ok(raw) = env::var("PI_BUILD_VERSION") {
-        let version = normalise(raw);
+        let version = normalise(&raw);
         // Keep the exact bytes the binary will report, so the workflow's check compares
         // like with like even if the tag had surprising characters in it.
         println!("cargo:rustc-env=PI_BUILD_VERSION={version}");
@@ -36,8 +36,8 @@ fn main() {
     let tag = env::var("GITHUB_REF_NAME").unwrap_or_default();
     let is_tag_push = env::var("GITHUB_REF_TYPE").is_ok_and(|t| t == "tag");
     if is_tag_push && !tag.is_empty() {
-        let expected = normalise(tag);
-        if let Some(binary) = env::var("PI_BUILD_VERSION").ok().map(normalise)
+        let expected = normalise(&tag);
+        if let Some(binary) = env::var("PI_BUILD_VERSION").ok().as_deref().map(normalise)
             && binary != expected
         {
             panic!("PI_BUILD_VERSION ({binary}) 与 tag ({expected}) 不一致");

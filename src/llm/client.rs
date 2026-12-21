@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use super::{Api, Delta, LlmError, Request, anthropic, responses};
+use super::{Api, Delta, LlmError, Request, StopReason, anthropic, responses};
 use crate::config::Provider;
 
 fn transport_detail(error: reqwest::Error) -> String {
@@ -31,6 +31,7 @@ pub struct Client {
 
 const DEFAULT_REQUEST_RETRIES: u32 = 5;
 const DEFAULT_STREAM_RETRIES: u32 = 2;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
 
 /// Ceiling on a buffered response body, and on a single SSE frame.
 ///
@@ -192,9 +193,7 @@ impl Client {
 
     /// Stream one assistant turn, invoking `on_delta` for every token.
     ///
-    /// A failure that produced **nothing** is retried within the provider's budget; one that
-    /// already delivered text is not. Tokens cannot be un-shown, so a second request would
-    /// print the answer twice and the caller would have to choose which copy to keep.
+    /// Thinking is a transient preview. A retry replaces it, but never repeats an answer.
     pub async fn stream(
         &self,
         req: &Request<'_>,
@@ -207,22 +206,10 @@ impl Client {
         let mut request_attempts = 0u32;
         let mut stream_attempts = 0u32;
         loop {
-            // Reset per attempt: what matters is whether *this* request has already put
-            // something on screen. `attempt` maintains it, because the decision it feeds —
-            // retry or report — is made there, where the partial completion still exists.
-            let mut emitted = false;
-            let (error, mut delay, attempts, limit) = match self
-                .attempt(req, provider, api, &api_key, &mut emitted, on_delta)
-                .await
-            {
-                Attempt::Finished(completion) => return Ok(completion),
-                Attempt::Failed { error, retry } => {
-                    if emitted {
-                        // Something is on screen: this cannot be retried, and the caller is
-                        // the one that knows what to do with a half-finished answer.
-                        return Err(error);
-                    }
-                    match retry {
+            let (error, mut delay, attempts, limit) =
+                match self.attempt(req, provider, api, &api_key, on_delta).await {
+                    Attempt::Finished(completion) => return Ok(completion),
+                    Attempt::Failed { error, retry } => match retry {
                         Retry::Never => return Err(error),
                         Retry::After(delay) => (
                             error,
@@ -240,9 +227,8 @@ impl Client {
                                 .stream_max_retries
                                 .unwrap_or(DEFAULT_STREAM_RETRIES),
                         ),
-                    }
-                }
-            };
+                    },
+                };
             if *attempts >= limit {
                 return Err(error);
             }
@@ -268,48 +254,62 @@ impl Client {
         }
     }
 
-    /// One request/response round trip, with no retry of its own.
-    ///
-    /// Sets `emitted` when the request puts text or thinking on screen. A failure after that
-    /// is not an [`Attempt::Failed`]: what already arrived is kept, and the completion comes
-    /// back carrying the error, exactly as it did before retries existed.
-    async fn attempt(
+    /// Build a POST request with provider auth, protocol headers, and optional session affinity.
+    fn post_request<T: serde::Serialize>(
         &self,
         req: &Request<'_>,
-        provider: &crate::config::Provider,
         api: Api,
         api_key: &str,
-        emitted: &mut bool,
-        on_delta: &mut dyn FnMut(Delta),
-    ) -> Attempt {
-        let mut request = if api == Api::AnthropicMessages {
-            let body = anthropic::build_request(req);
-            let mut request = self
-                .http
-                .post(anthropic::endpoint(&provider.base_url))
-                .json(&body);
-            for (name, value) in
-                anthropic::headers(api_key, provider.compat(req.model).supports_long_cache)
-            {
+        body: &T,
+    ) -> reqwest::RequestBuilder {
+        let provider = req.provider;
+        let compat = provider.compat(req.model);
+        let url = match api {
+            Api::AnthropicMessages => anthropic::endpoint(&provider.base_url),
+            Api::OpenAiResponses => responses::endpoint(&provider.base_url),
+        };
+        let mut request = self.http.post(url).json(body);
+        if api == Api::AnthropicMessages {
+            for (name, value) in anthropic::headers(api_key, compat.supports_long_cache) {
                 request = request.header(name, value);
             }
-            request
         } else {
-            let mut request = self
-                .http
-                .post(responses::endpoint(&provider.base_url))
-                .json(&responses::build_request(req, true));
             request = request.bearer_auth(api_key);
-            request
-        };
-        if provider.compat(req.model).send_session_affinity {
+        }
+        if compat.send_session_affinity {
             // Only meaningful behind a load balancer, but harmless elsewhere, and it
             // is what keeps a session pinned to the backend holding its cache.
             request = request
                 .header("x-session-affinity", req.session_id)
                 .header("x-session-id", req.session_id);
         }
-        let idle = Duration::from_millis(provider.stream_idle_timeout_ms.unwrap_or(300_000));
+        request
+    }
+
+    /// One request/response round trip, with no retry of its own.
+    async fn attempt(
+        &self,
+        req: &Request<'_>,
+        provider: &crate::config::Provider,
+        api: Api,
+        api_key: &str,
+        on_delta: &mut dyn FnMut(Delta),
+    ) -> Attempt {
+        let request = match api {
+            Api::AnthropicMessages => {
+                let body = anthropic::build_request(req);
+                self.post_request(req, api, api_key, &body)
+            }
+            Api::OpenAiResponses => {
+                let body = responses::build_request(req, true);
+                self.post_request(req, api, api_key, &body)
+            }
+        };
+        let idle = Duration::from_millis(
+            provider
+                .stream_idle_timeout_ms
+                .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+        );
         let response = match tokio::time::timeout(idle, request.send()).await {
             Err(_) => {
                 return Attempt::Failed {
@@ -363,35 +363,40 @@ impl Client {
         // `chunk()` is inherent on `Response`, so no extra stream-trait dependency is
         // needed just to read the body incrementally.
         //
-        // The interruption is classified once the read loop is over, which is why the loop
-        // body only records what went wrong. Inside it, `forward` holds the borrow on
-        // `emitted`; afterwards the flag can be read.
-        let mut interruption: Option<String> = None;
+        // An answer or a hosted search must not be repeated. Local calls are held
+        // until the terminal event confirms the whole response.
+        let mut can_retry = true;
+        let mut interruption: Option<LlmError> = None;
         {
-            // A notice is not output: the status line for a retry must not itself be what
-            // makes the next retry impossible.
             let mut forward = |delta: Delta| {
-                *emitted |= matches!(delta, Delta::Text(_) | Delta::Thinking(_));
+                if matches!(&delta, Delta::Text(text) if !text.trim().is_empty())
+                    || matches!(delta, Delta::Notice(_))
+                {
+                    can_retry = false;
+                }
                 on_delta(delta);
             };
             loop {
                 let chunk = match tokio::time::timeout(idle, response.chunk()).await {
                     Err(_) => {
-                        interruption = Some("流式响应空闲超时".into());
+                        interruption = Some(LlmError::Transport("流式响应空闲超时".into()));
                         break;
                     }
                     Ok(result) => match result {
                         Ok(Some(chunk)) => chunk,
                         Ok(None) => break,
                         Err(err) => {
-                            interruption = Some(format!("流式传输中断：{}", transport_detail(err)));
+                            interruption = Some(LlmError::Transport(format!(
+                                "流式传输中断：{}",
+                                transport_detail(err)
+                            )));
                             break;
                         }
                     },
                 };
                 buffer.extend_from_slice(&chunk);
                 if let Err(err) = drain_sse(&mut buffer, api, &mut assemblers, &mut forward) {
-                    interruption = Some(err.to_string());
+                    interruption = Some(err);
                     break;
                 }
                 if assemblers.terminal {
@@ -400,7 +405,7 @@ impl Client {
                 }
                 tokio::task::yield_now().await;
                 if buffer.len() > MAX_RESPONSE_BYTES {
-                    interruption = Some(frame_too_large().to_string());
+                    interruption = Some(frame_too_large());
                     break;
                 }
             }
@@ -410,26 +415,40 @@ impl Client {
                     .map_err(|err| LlmError::Decode(err.to_string()))
                     .and_then(|frame| dispatch(frame, api, &mut assemblers, &mut forward))
             {
-                interruption = Some(err.to_string());
+                interruption = Some(err);
             }
         }
-        // The connection broke partway. If nothing was shown yet this is just a failed
-        // attempt and worth retrying; if text already arrived it is the caller's answer,
-        // cut short, and pretending a second request would fix it would duplicate it.
         if interruption.is_none() && !assemblers.terminal {
-            interruption = Some("流式响应在完成事件之前结束".into());
+            interruption = Some(LlmError::Transport("流式响应在完成事件之前结束".into()));
         }
-        if let Some(reason) = interruption {
-            return if *emitted {
-                Attempt::Finished(assemblers.finish(api).failed(reason))
+        if let Some(error) = interruption {
+            return if !can_retry {
+                Attempt::Finished(assemblers.finish(api).failed(error.to_string()))
             } else {
                 Attempt::Failed {
-                    error: LlmError::Transport(reason),
+                    error,
                     retry: Retry::StreamAfter(Duration::ZERO),
                 }
             };
         }
-        Attempt::Finished(assemblers.finish(api))
+        let completion = assemblers.finish(api);
+        if completion.stop_reason == StopReason::Stop
+            && completion.text().trim().is_empty()
+            && !req
+                .model
+                .context_window
+                .is_some_and(|w| completion.usage.exceeds_window(w))
+        {
+            return if can_retry {
+                Attempt::Failed {
+                    error: LlmError::EmptyResponse,
+                    retry: Retry::StreamAfter(Duration::ZERO),
+                }
+            } else {
+                Attempt::Finished(completion.failed(LlmError::EmptyResponse.to_string()))
+            };
+        }
+        Attempt::Finished(completion)
     }
 
     /// Buffered auxiliary completion with its own routing identity and tools disabled.
@@ -465,26 +484,12 @@ impl Client {
         let api = api_of(provider)?;
         let api_key = Self::api_key(provider)?;
         let body = summary_request_body(req)?;
-        let endpoint = match api {
-            Api::AnthropicMessages => anthropic::endpoint(&provider.base_url),
-            Api::OpenAiResponses => responses::endpoint(&provider.base_url),
-        };
-        let mut request = self.http.post(endpoint).json(&body);
-        if api == Api::AnthropicMessages {
-            for (name, value) in
-                anthropic::headers(&api_key, provider.compat(req.model).supports_long_cache)
-            {
-                request = request.header(name, value);
-            }
-        } else {
-            request = request.bearer_auth(&api_key);
-        }
-        if provider.compat(req.model).send_session_affinity {
-            request = request
-                .header("x-session-affinity", req.session_id)
-                .header("x-session-id", req.session_id);
-        }
-        let idle = Duration::from_millis(provider.stream_idle_timeout_ms.unwrap_or(300_000));
+        let request = self.post_request(req, api, &api_key, &body);
+        let idle = Duration::from_millis(
+            provider
+                .stream_idle_timeout_ms
+                .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+        );
         let response = tokio::time::timeout(idle, request.send())
             .await
             .map_err(|_| LlmError::Transport("等待响应超时".into()))?
@@ -1084,38 +1089,33 @@ mod tests {
         socket.flush().unwrap();
     }
 
-    /// A server that answers with `statuses` in order, one connection each.
-    ///
-    /// Every response is a complete SSE body unless the status says otherwise, so a test can
-    /// say "503, then a real answer" and watch the client reconnect.
     fn scripted_server(statuses: Vec<u16>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        response_server(statuses.into_iter().map(|status| {
+            let body = if status == 200 {
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n".to_string()
+            } else {
+                r#"{"error":{"message":"busy"}}"#.to_string()
+            };
+            (status, body)
+        }).collect())
+    }
+
+    fn response_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for (index, status) in statuses.iter().enumerate() {
+            for (index, (status, response)) in responses.into_iter().enumerate() {
                 let Some((mut socket, body)) =
                     accept_request(&listener, std::time::Duration::from_secs(10))
                 else {
                     panic!("connection {index} never arrived");
                 };
                 seen.push(body);
-                if *status == 200 {
-                    respond(
-                        &mut socket,
-                        200,
-                        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
-                        0,
-                    );
-                } else {
-                    respond(
-                        &mut socket,
-                        *status,
-                        &format!("{{\"error\":{{\"message\":\"busy {index}\"}}}}"),
-                        0,
-                    );
-                }
+                respond(&mut socket, status, &response, 0);
             }
             seen
         });
@@ -1140,11 +1140,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thinking_only_eof_and_empty_completions_share_the_stream_budget() {
+        let thinking =
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"discard\"}\n\n";
+        let truncated = format!(
+            "{thinking}data: {{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\""
+        );
+        let empty = format!(
+            "{thinking}data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\"}}}}\n\n"
+        );
+        let answer = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n";
+        for limit in [0, 1, 2] {
+            let mut replies = vec![
+                (200, truncated.clone()),
+                (200, empty.clone()),
+                (200, answer.into()),
+            ];
+            replies.truncate(limit + 1);
+            let (base_url, server) = response_server(replies);
+            let provider = Provider {
+                api: "responses".into(),
+                base_url,
+                api_key: Some("test".into()),
+                stream_max_retries: Some(limit as u32),
+                request_max_retries: Some(0),
+                ..Default::default()
+            };
+            let model = crate::config::ModelConfig::default();
+            let mut retries = Vec::new();
+            let result = Client::local_test_client()
+                .stream(
+                    &streaming_request(&provider, &model, &[], &[]),
+                    &mut |delta| {
+                        if let Delta::Retry(retry) = delta {
+                            retries.push(retry);
+                        }
+                    },
+                )
+                .await;
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), limit + 1);
+            assert!(requests.iter().all(|r| r == &requests[0]));
+            assert_eq!(retries.len(), limit);
+            match limit {
+                0 => assert!(result.unwrap_err().to_string().contains("EOF")),
+                1 => assert!(matches!(result, Err(LlmError::EmptyResponse))),
+                _ => {
+                    let completion = result.unwrap();
+                    assert_eq!(completion.text(), "ok");
+                    assert!(completion.message.thinking().is_empty());
+                    assert_eq!(retries[0].attempt, 1);
+                    assert_eq!(retries[0].kind, "decode");
+                    assert!(retries[0].error.contains("EOF"));
+                    assert_eq!(retries[1].attempt, 2);
+                    assert_eq!(retries[1].kind, "empty_response");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_terminal_outcomes_and_hosted_tools_are_not_replayed() {
+        for (api, body, expected) in [
+            (
+                "responses",
+                "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+                StopReason::Length,
+            ),
+            (
+                "responses",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"web_search_call\",\"id\":\"s\"}}\n\n",
+                StopReason::Error,
+            ),
+            (
+                "responses",
+                "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"failed\"}}}\n\n",
+                StopReason::Error,
+            ),
+            (
+                "messages",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                StopReason::Pause,
+            ),
+        ] {
+            let (base_url, server) = response_server(vec![(200, body.into())]);
+            let provider = Provider {
+                api: api.into(),
+                base_url,
+                api_key: Some("test".into()),
+                ..Default::default()
+            };
+            let model = crate::config::ModelConfig::default();
+            let mut events = Vec::new();
+            let result = Client::local_test_client()
+                .stream(&streaming_request(&provider, &model, &[], &[]), &mut |d| {
+                    events.push(d)
+                })
+                .await
+                .unwrap();
+            server.join().unwrap();
+            assert_eq!(result.stop_reason, expected);
+            assert!(!events.iter().any(|d| matches!(d, Delta::Retry(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_overflow_with_empty_text_is_returned_for_compaction_instead_of_retried() {
+        let body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":0}}}\n\n";
+        let (base_url, server) = response_server(vec![(200, body.into())]);
+        let provider = Provider {
+            api: "responses".into(),
+            base_url,
+            api_key: Some("test".into()),
+            stream_max_retries: Some(2),
+            ..Default::default()
+        };
+        let model = crate::config::ModelConfig {
+            id: "m".into(),
+            context_window: Some(500),
+            ..Default::default()
+        };
+        let mut retries = Vec::new();
+        let completion = Client::local_test_client()
+            .stream(
+                &streaming_request(&provider, &model, &[], &[]),
+                &mut |delta| {
+                    if let Delta::Retry(retry) = delta {
+                        retries.push(retry);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(retries.is_empty());
+        assert_eq!(completion.stop_reason, StopReason::Stop);
+        assert!(completion.usage.exceeds_window(500));
+    }
+
+    #[tokio::test]
     async fn terminal_events_finish_without_waiting_for_http_eof() {
         for (api, body, failed) in [
             (
                 "responses",
-                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
                 false,
             ),
             (
@@ -1154,7 +1293,7 @@ mod tests {
             ),
             (
                 "messages",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
                 false,
             ),
             (
@@ -1195,6 +1334,9 @@ mod tests {
             drop(release);
             server.join().unwrap();
             let completion = result.expect("terminal event must end the stream").unwrap();
+            if !failed {
+                assert_eq!(completion.text(), "ok");
+            }
             assert_eq!(
                 completion.stop_reason == super::super::StopReason::Error,
                 failed
