@@ -30,8 +30,8 @@ curl -fsSL https://raw.githubusercontent.com/imengying/mpi/main/install.sh | sh 
 装好后的升级不用重新跑脚本，`pi update` 就地自更新：下载最新 Release、
 按 GitHub 提供的 sha256 校验、原子替换自身。
 
-脚本只依赖 POSIX sh、curl（或 wget）、tar，以及 sha256sum（或 shasum）。产物覆盖 Linux / macOS 的
-x86_64 / aarch64；Linux 产物要求 glibc ≥ 2.39（ubuntu-24.04 构建），脚本会先检查
+脚本只依赖 POSIX sh、curl（或 wget）、tar，以及 sha256sum（或 shasum）。产物覆盖 Linux 的
+x86_64 / aarch64 与 macOS 的 aarch64；Linux 产物要求 glibc ≥ 2.39（ubuntu-24.04 构建），脚本会先检查
 再下载，musl（Alpine 等）暂无产物。需要代理时设 `https_proxy` 环境变量即可，
 curl / wget 会自己认。
 
@@ -233,7 +233,6 @@ targets：
 |---|---|
 | `x86_64-unknown-linux-gnu` | ubuntu-24.04（glibc） |
 | `aarch64-unknown-linux-gnu` | ubuntu-24.04-arm（glibc） |
-| `x86_64-apple-darwin` | macos-15-intel |
 | `aarch64-apple-darwin` | macos-15 |
 
 Linux 二进制依赖 runner 自带的 glibc（当前 2.39），构建摘要里会列出它实际引用到的
@@ -246,7 +245,7 @@ Linux 二进制依赖 runner 自带的 glibc（当前 2.39），构建摘要里�
 构建用 `--locked`，即按 `Cargo.lock` 里锁定的版本编译；依赖更新走
 `cargo update` 后提交 lock 文件。
 PR 和 main 分支推送会在 Linux、macOS 上检查格式、Clippy、Rust 测试与终端退出；
-发布前四个平台都运行测试。
+发布前三个构建目标都运行测试。
 
 ## 命令
 

@@ -46,7 +46,7 @@ vt100 = "0.18.1"
 [profile.release]
 # Shipping profile in the shape fast CLIs use: full opts, thin LTO, one codegen
 # unit, symbols stripped. opt-level 2 compiled faster but left a larger, slower
-# binary. Fat LTO is skipped — it multiplies CI time across the four targets for
+# binary. Fat LTO is skipped — it multiplies CI time across the three targets for
 # a smaller gain, and `cargo test --release` builds this same profile.
 opt-level = 3
 lto = "thin"

@@ -75,6 +75,9 @@ case "$ARCH" in
   aarch64|arm64) TRIPLE_ARCH=aarch64 ;;
   *) die "不支持的架构：$ARCH（产物只有 x86_64 和 aarch64）" ;;
 esac
+if [ "$TRIPLE_OS" = apple-darwin ] && [ "$TRIPLE_ARCH" = x86_64 ]; then
+  die '不支持 Intel Mac（x86_64-apple-darwin），macOS 产物只有 Apple 芯片（aarch64）'
+fi
 TARGET="$TRIPLE_ARCH-$TRIPLE_OS"
 
 # Linux 产物在 ubuntu-24.04 上构建，绑 runner 自带的 glibc；过低装上也是起不来，

@@ -16,8 +16,9 @@ use crate::cli;
 const REPO: &str = "imengying/mpi";
 
 pub async fn run() -> Result<()> {
-    let triple = target_triple()
-        .context("当前平台没有对应的 Release 产物（只有 Linux / macOS 的 x86_64 / aarch64）")?;
+    let triple = target_triple().context(
+        "当前平台没有对应的 Release 产物（只有 Linux 的 x86_64 / aarch64 和 macOS 的 aarch64）",
+    )?;
     let current = cli::version();
 
     let http = reqwest::Client::builder()
@@ -57,7 +58,7 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
 
-    // A release always carries all four targets, so a miss here means the asset naming
+    // A release always carries all three targets, so a miss here means the asset naming
     // changed — say so instead of downloading something guessed at.
     let asset_name = format!("pi-{latest}-{triple}.tar.gz");
     let asset = release["assets"]
@@ -139,7 +140,6 @@ pub fn target_triple() -> Option<&'static str> {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("x86_64", "linux") => Some("x86_64-unknown-linux-gnu"),
         ("aarch64", "linux") => Some("aarch64-unknown-linux-gnu"),
-        ("x86_64", "macos") => Some("x86_64-apple-darwin"),
         ("aarch64", "macos") => Some("aarch64-apple-darwin"),
         _ => None,
     }
@@ -231,7 +231,6 @@ mod tests {
                 [
                     "x86_64-unknown-linux-gnu",
                     "aarch64-unknown-linux-gnu",
-                    "x86_64-apple-darwin",
                     "aarch64-apple-darwin",
                 ]
                 .contains(&triple),
