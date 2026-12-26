@@ -60,7 +60,7 @@ fn search_uses_the_protocol_on_official_and_gateway_endpoints() {
                     let summary =
                         serde_json::to_value(summary_request_body(&req).unwrap()).unwrap();
                     assert_eq!(summary["tools"], normal["tools"]);
-                    assert_eq!(summary["stream"], false);
+                    assert_eq!(summary["stream"], true);
                     if !declared.is_empty() {
                         assert_eq!(
                             summary["tool_choice"],

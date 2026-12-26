@@ -976,8 +976,7 @@ pub fn headers(api_key: &str, long_cache: bool) -> Vec<(&'static str, String)> {
     headers
 }
 
-/// Non-streaming response shape, used for compaction requests that do not need to be
-/// rendered token by token.
+/// Non-streaming Anthropic Messages response shape.
 #[derive(Debug, Deserialize)]
 pub struct FullResponse {
     #[serde(default)]

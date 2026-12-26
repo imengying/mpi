@@ -50,12 +50,17 @@ async fn compaction_has_separate_session_headers_and_no_main_cache_key() {
         let mut bytes = vec![0; headers["content-length"].parse::<usize>().unwrap()];
         reader.read_exact(&mut bytes).unwrap();
         let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let response = serde_json::json!({
-            "status":"completed",
-            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\n完成第一项任务"}]}],
-            "usage":{"input_tokens":10000,"output_tokens":30,
-                     "input_tokens_details":{"cached_tokens":9000}}}).to_string();
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        let event = serde_json::json!({
+            "type":"response.completed",
+            "response":{
+                "status":"completed",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\n完成第一项任务"}]}],
+                "usage":{"input_tokens":10000,"output_tokens":30,
+                         "input_tokens_details":{"cached_tokens":9000}}
+            }
+        });
+        let response = format!("data: {event}\n\n");
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
         (request, headers)
     });
     let provider: Provider = serde_json::from_value(serde_json::json!({
@@ -109,7 +114,8 @@ async fn compaction_has_separate_session_headers_and_no_main_cache_key() {
     assert_eq!(headers["x-session-id"], "summary-session");
     assert_eq!(headers["x-session-affinity"], "summary-session");
     assert!(request.get("prompt_cache_key").is_none());
-    // The summary request keeps the tools but forbids calling one.
+    // The summary request keeps the tools, streams over SSE, and forbids calling any tool.
+    assert_eq!(request["stream"], true);
     assert_eq!(request["tool_choice"], "none");
     assert_eq!(request["tools"].as_array().unwrap().len(), tools.len());
     // The Responses shape carries the system prompt in `instructions` and the turns in
@@ -169,11 +175,16 @@ async fn a_compaction_carries_the_environment_block_through_the_real_path() {
         }
         let mut bytes = vec![0; headers["content-length"].parse::<usize>().unwrap()];
         reader.read_exact(&mut bytes).unwrap();
-        let response = serde_json::json!({
-            "status":"completed",
-            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\n继续"}]}],
-                "usage":{"prompt_tokens":10000,"completion_tokens":30}}).to_string();
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        let event = serde_json::json!({
+            "type":"response.completed",
+            "response":{
+                "status":"completed",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\n继续"}]}],
+                "usage":{"prompt_tokens":10000,"completion_tokens":30}
+            }
+        });
+        let response = format!("data: {event}\n\n");
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
     });
     let provider: Provider = serde_json::from_value(
         serde_json::json!({"api":"responses","base_url":format!("http://{address}/v1"),"api_key":"k"}),
@@ -264,13 +275,18 @@ async fn a_block_that_opens_a_split_turn_is_still_pushed_only_once() {
         }
         let mut body = vec![0; length.expect("missing Content-Length")];
         reader.read_exact(&mut body).unwrap();
-        let response = serde_json::json!({
-            "status":"completed",
-            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\n继续"}]}],
-                "usage":{"prompt_tokens":10,"completion_tokens":3}}).to_string();
+        let event = serde_json::json!({
+            "type":"response.completed",
+            "response":{
+                "status":"completed",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\n继续"}]}],
+                "usage":{"prompt_tokens":10,"completion_tokens":3}
+            }
+        });
+        let response = format!("data: {event}\n\n");
         write!(
             socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
             response.len()
         )
         .unwrap();

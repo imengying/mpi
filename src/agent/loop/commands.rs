@@ -608,14 +608,18 @@ mod tests {
             reader.read_exact(&mut body).unwrap();
             seen.store(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(delay);
-            let response = serde_json::json!({
-                "status":"completed",
-                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\n测试"}]}],
-                "usage":{"input_tokens":100,"output_tokens":10}})
-            .to_string();
+            let event = serde_json::json!({
+                "type":"response.completed",
+                "response":{
+                    "status":"completed",
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"## Goal\n测试"}]}],
+                    "usage":{"input_tokens":100,"output_tokens":10}
+                }
+            });
+            let response = format!("data: {event}\n\n");
             let _ = write!(
                 socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
                 response.len()
             );
         });

@@ -422,7 +422,7 @@ fn summary_requests_keep_the_prefix_without_reusing_the_main_cache_key() {
                 serde_json::json!("none")
             }
         );
-        assert_eq!(summary["stream"], false);
+        assert_eq!(summary["stream"], true);
     }
     assert_eq!(
         prefix, original,

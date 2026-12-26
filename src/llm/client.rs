@@ -1,4 +1,4 @@
-//! HTTP plumbing shared by both providers: one streaming call, one buffered call.
+//! HTTP plumbing shared by both providers: streaming turns and streaming auxiliary summaries.
 //!
 //! SSE framing is parsed by hand: both providers send `data:` lines that feed straight
 //! into the provider-specific assemblers.
@@ -200,35 +200,78 @@ impl Client {
         on_delta: &mut dyn FnMut(Delta),
     ) -> Result<super::Completion, LlmError> {
         super::validate_tool_history(req.messages)?;
+        let api = api_of(req.provider)?;
+        match api {
+            Api::AnthropicMessages => {
+                let body = anthropic::build_request(req);
+                self.stream_body(req, api, &body, false, on_delta).await
+            }
+            Api::OpenAiResponses => {
+                let body = responses::build_request(req, true);
+                self.stream_body(req, api, &body, false, on_delta).await
+            }
+        }
+    }
+
+    /// Auxiliary completion with its own routing identity and tools disabled.
+    ///
+    /// Streams over SSE just like normal turns so gateways and proxies can flush HTTP 200
+    /// headers and `: keep-alive` comments during long-context prefill instead of hitting a
+    /// response-header timeout. Nothing is rendered to the terminal, so mid-stream transport
+    /// drops may retry within `stream_max_retries`.
+    pub async fn complete(&self, req: &Request<'_>) -> Result<super::Completion, LlmError> {
+        super::validate_tool_history(req.messages)?;
+        let api = api_of(req.provider)?;
+        let body = summary_request_body(req)?;
+        self.stream_body(req, api, &body, true, &mut |_| {}).await
+    }
+
+    async fn stream_body<T: serde::Serialize>(
+        &self,
+        req: &Request<'_>,
+        api: Api,
+        body: &T,
+        allow_midstream_retry: bool,
+        on_delta: &mut dyn FnMut(Delta),
+    ) -> Result<super::Completion, LlmError> {
         let provider = req.provider;
-        let api = api_of(provider)?;
         let api_key = Self::api_key(provider)?;
         let mut request_attempts = 0u32;
         let mut stream_attempts = 0u32;
         loop {
-            let (error, mut delay, attempts, limit) =
-                match self.attempt(req, provider, api, &api_key, on_delta).await {
-                    Attempt::Finished(completion) => return Ok(completion),
-                    Attempt::Failed { error, retry } => match retry {
-                        Retry::Never => return Err(error),
-                        Retry::After(delay) => (
-                            error,
-                            delay,
-                            &mut request_attempts,
-                            provider
-                                .request_max_retries
-                                .unwrap_or(DEFAULT_REQUEST_RETRIES),
-                        ),
-                        Retry::StreamAfter(delay) => (
-                            error,
-                            delay,
-                            &mut stream_attempts,
-                            provider
-                                .stream_max_retries
-                                .unwrap_or(DEFAULT_STREAM_RETRIES),
-                        ),
-                    },
-                };
+            let (error, mut delay, attempts, limit) = match self
+                .attempt(
+                    req,
+                    provider,
+                    api,
+                    &api_key,
+                    body,
+                    allow_midstream_retry,
+                    on_delta,
+                )
+                .await
+            {
+                Attempt::Finished(completion) => return Ok(completion),
+                Attempt::Failed { error, retry } => match retry {
+                    Retry::Never => return Err(error),
+                    Retry::After(delay) => (
+                        error,
+                        delay,
+                        &mut request_attempts,
+                        provider
+                            .request_max_retries
+                            .unwrap_or(DEFAULT_REQUEST_RETRIES),
+                    ),
+                    Retry::StreamAfter(delay) => (
+                        error,
+                        delay,
+                        &mut stream_attempts,
+                        provider
+                            .stream_max_retries
+                            .unwrap_or(DEFAULT_STREAM_RETRIES),
+                    ),
+                },
+            };
             if *attempts >= limit {
                 return Err(error);
             }
@@ -287,24 +330,18 @@ impl Client {
     }
 
     /// One request/response round trip, with no retry of its own.
-    async fn attempt(
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt<T: serde::Serialize>(
         &self,
         req: &Request<'_>,
         provider: &crate::config::Provider,
         api: Api,
         api_key: &str,
+        body: &T,
+        allow_midstream_retry: bool,
         on_delta: &mut dyn FnMut(Delta),
     ) -> Attempt {
-        let request = match api {
-            Api::AnthropicMessages => {
-                let body = anthropic::build_request(req);
-                self.post_request(req, api, api_key, &body)
-            }
-            Api::OpenAiResponses => {
-                let body = responses::build_request(req, true);
-                self.post_request(req, api, api_key, &body)
-            }
-        };
+        let request = self.post_request(req, api, api_key, body);
         let idle = Duration::from_millis(
             provider
                 .stream_idle_timeout_ms
@@ -369,8 +406,9 @@ impl Client {
         let mut interruption: Option<LlmError> = None;
         {
             let mut forward = |delta: Delta| {
-                if matches!(&delta, Delta::Text(text) if !text.trim().is_empty())
-                    || matches!(delta, Delta::Notice(_))
+                if !allow_midstream_retry
+                    && (matches!(&delta, Delta::Text(text) if !text.trim().is_empty())
+                        || matches!(delta, Delta::Notice(_)))
                 {
                     can_retry = false;
                 }
@@ -449,85 +487,6 @@ impl Client {
             };
         }
         Attempt::Finished(completion)
-    }
-
-    /// Buffered auxiliary completion with its own routing identity and tools disabled.
-    pub async fn complete(&self, req: &Request<'_>) -> Result<super::Completion, LlmError> {
-        let limit = req
-            .provider
-            .request_max_retries
-            .unwrap_or(DEFAULT_REQUEST_RETRIES);
-        for attempt in 0..=limit {
-            match self.complete_once(req).await {
-                Err(error)
-                    if attempt < limit
-                        && matches!(
-                            &error,
-                            LlmError::Transport(_)
-                                | LlmError::Api {
-                                    status: 500..=599,
-                                    ..
-                                }
-                        ) =>
-                {
-                    tokio::time::sleep(retry_delay(RETRY_BASE_DELAY, attempt + 1)).await;
-                }
-                result => return result,
-            }
-        }
-        unreachable!("last attempt returns")
-    }
-
-    async fn complete_once(&self, req: &Request<'_>) -> Result<super::Completion, LlmError> {
-        super::validate_tool_history(req.messages)?;
-        let provider = req.provider;
-        let api = api_of(provider)?;
-        let api_key = Self::api_key(provider)?;
-        let body = summary_request_body(req)?;
-        let request = self.post_request(req, api, &api_key, &body);
-        let idle = Duration::from_millis(
-            provider
-                .stream_idle_timeout_ms
-                .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
-        );
-        let response = tokio::time::timeout(idle, request.send())
-            .await
-            .map_err(|_| LlmError::Transport("等待响应超时".into()))?
-            .map_err(|err| {
-                if err.is_builder() {
-                    LlmError::Decode(err.to_string())
-                } else {
-                    LlmError::Transport(transport_detail(err))
-                }
-            })?;
-        let status = response.status();
-        let limit = if status.is_success() {
-            MAX_RESPONSE_BYTES
-        } else {
-            MAX_ERROR_BYTES
-        };
-        let text = bounded_body(response, idle, limit).await?;
-        if !status.is_success() {
-            return Err(LlmError::Api {
-                status: status.as_u16(),
-                message: describe_error(&text),
-            });
-        }
-        let decode = |err: serde_json::Error| {
-            LlmError::Decode(format!("{err}: {}", crate::util::truncate(&text, 300, "…")))
-        };
-        match api {
-            Api::AnthropicMessages => serde_json::from_str::<anthropic::FullResponse>(&text)
-                .map(|full| full.assemble(&provider.base_url, &req.model.id))
-                .map_err(decode),
-            Api::OpenAiResponses => {
-                let mut assembler = responses::Assembler::default();
-                assembler.issued_by(&provider.base_url, &req.model.id);
-                serde_json::from_str::<responses::FullResponse>(&text)
-                    .map(|full| full.assemble(assembler))
-                    .map_err(decode)
-            }
-        }
     }
 }
 
@@ -666,16 +625,19 @@ pub enum SummaryBody {
 }
 
 /// Keep cached schemas while prohibiting tool invocation for the auxiliary request.
+///
+/// Streams over SSE like normal turns so gateways can flush headers and keep-alives during
+/// long-context prefill without hitting client or proxy response-header timeouts.
 pub fn summary_request_body(req: &Request<'_>) -> Result<SummaryBody, LlmError> {
     Ok(match api_of(req.provider)? {
         Api::AnthropicMessages => {
             let mut body = anthropic::build_request(req);
-            body.stream = false;
+            body.stream = true;
             body.prohibit_tools();
             SummaryBody::Messages(body)
         }
         Api::OpenAiResponses => {
-            let mut body = responses::build_request(req, false);
+            let mut body = responses::build_request(req, true);
             body.prohibit_tools();
             SummaryBody::Responses(body)
         }
@@ -1545,5 +1507,106 @@ mod tests {
         assert_eq!(completion.stop_reason, super::super::StopReason::Error);
         // One connection: the answer was on screen, so there was nothing to retry.
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn complete_streams_summary_and_survives_keepalives_past_idle_timeout() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, raw) = accept_request(&listener, Duration::from_secs(5)).unwrap();
+            let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(req["stream"], true);
+            assert_eq!(req["tool_choice"], "none");
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            socket.flush().unwrap();
+            // Total wait (160ms) exceeds stream_idle_timeout_ms (80ms), kept alive by comments.
+            for _ in 0..4 {
+                socket.write_all(b": keep-alive\n\n").unwrap();
+                socket.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            socket
+                .write_all(
+                    b"data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"## Goal\\nok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+        });
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "name":"test", "api":"responses", "base_url":format!("http://{address}/v1"), "api_key":"k",
+            "stream_idle_timeout_ms":80, "request_max_retries":0, "stream_max_retries":0
+        }))
+        .unwrap();
+        let model = crate::config::ModelConfig {
+            id: "m".into(),
+            ..Default::default()
+        };
+        let messages = vec![super::super::Message::user_text("summarize")];
+        let tools = vec![super::super::ToolSpec {
+            name: "read".into(),
+            description: "read file".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        }];
+        let completion = Client::local_test_client()
+            .complete(&streaming_request(&provider, &model, &messages, &tools))
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(completion.text(), "## Goal\nok");
+        assert_eq!(completion.stop_reason, StopReason::Stop);
+    }
+
+    #[tokio::test]
+    async fn complete_retries_midstream_drop_because_nothing_was_rendered() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            // Attempt 1: partial summary text followed by an abrupt EOF.
+            let (mut s1, body1) = accept_request(&listener, Duration::from_secs(5)).unwrap();
+            seen.push(body1);
+            respond(
+                &mut s1,
+                200,
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"half\"}\n\n",
+                500,
+            );
+            drop(s1);
+            // Attempt 2: full summary succeeds cleanly.
+            let (mut s2, body2) = accept_request(&listener, Duration::from_secs(5)).unwrap();
+            seen.push(body2);
+            respond(
+                &mut s2,
+                200,
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"## Goal\\ncomplete\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                0,
+            );
+            seen
+        });
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "name":"test", "api":"responses", "base_url":format!("http://{address}/v1"), "api_key":"k",
+            "stream_max_retries":1, "request_max_retries":0
+        }))
+        .unwrap();
+        let model = crate::config::ModelConfig {
+            id: "m".into(),
+            ..Default::default()
+        };
+        let messages = vec![super::super::Message::user_text("summarize")];
+        let completion = Client::local_test_client()
+            .complete(&streaming_request(&provider, &model, &messages, &[]))
+            .await
+            .unwrap();
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(completion.text(), "## Goal\ncomplete");
+        assert_eq!(completion.stop_reason, StopReason::Stop);
     }
 }
