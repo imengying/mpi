@@ -23,13 +23,13 @@ crossterm = "0.29.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 anyhow = "1.0.105"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 dirs = "7.0.0"
 unicode-width = "0.2.3"
 unicode-segmentation = "1.14.0"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 similar = "3.3.0"
-uuid = { version = "1.29.3", features = ["v7"] }
+uuid = { version = "1.30.0", features = ["v7"] }
 # Clipboard image input. Pixels are re-encoded as PNG; a JPEG/TIFF stack is never
 # on this path, so the encoder is `png` rather than `image`.
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
@@ -38,7 +38,7 @@ base64 = "0.23.1"
 png = "0.18.1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["process"] }
+rustix = { version = "1.1.7", features = ["process"] }
 
 [dev-dependencies]
 vt100 = "0.18.1"

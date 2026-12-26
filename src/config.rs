@@ -801,7 +801,7 @@ impl Usage {
     /// Cache hit rate over the prompt tokens of the most recent request.
     pub fn hit_rate(&self) -> Option<f64> {
         let prompt = self.prompt_tokens();
-        (prompt > 0).then(|| self.cache_read as f64 / prompt as f64 * 100.0)
+        (prompt > 0).then_some(self.cache_read as f64 / prompt as f64 * 100.0)
     }
 }
 

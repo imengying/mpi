@@ -543,7 +543,7 @@ fn output_rate(tokens: u64, outcome: &TurnOutcome) -> Option<Rate> {
         let window = outcome.elapsed.saturating_sub(first);
         // A decode window under the clock's resolution cannot carry a rate, and dividing by a
         // near-zero window would print a spike where the measurement simply ran out.
-        (window >= MINIMUM).then(|| tokens as f64 / window.as_secs_f64())
+        (window >= MINIMUM).then_some(tokens as f64 / window.as_secs_f64())
     });
     Some(Rate { decode, overall })
 }

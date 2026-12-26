@@ -1517,6 +1517,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
             let (mut socket, raw) = accept_request(&listener, Duration::from_secs(5)).unwrap();
+            socket.set_nodelay(true).unwrap();
             let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(req["stream"], true);
             assert_eq!(req["tool_choice"], "none");
@@ -1526,11 +1527,11 @@ mod tests {
             )
             .unwrap();
             socket.flush().unwrap();
-            // Total wait (160ms) exceeds stream_idle_timeout_ms (80ms), kept alive by comments.
-            for _ in 0..4 {
+            // Total wait (600ms) exceeds stream_idle_timeout_ms (400ms), kept alive by comments.
+            for _ in 0..6 {
                 socket.write_all(b": keep-alive\n\n").unwrap();
                 socket.flush().unwrap();
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(100));
             }
             socket
                 .write_all(
@@ -1541,7 +1542,7 @@ mod tests {
         });
         let provider: Provider = serde_json::from_value(serde_json::json!({
             "name":"test", "api":"responses", "base_url":format!("http://{address}/v1"), "api_key":"k",
-            "stream_idle_timeout_ms":80, "request_max_retries":0, "stream_max_retries":0
+            "stream_idle_timeout_ms":400, "request_max_retries":0, "stream_max_retries":0
         }))
         .unwrap();
         let model = crate::config::ModelConfig {
